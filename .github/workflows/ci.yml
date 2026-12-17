@@ -29,8 +29,23 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+  openh264-decoder:
+    name: Build OpenH264 decoder.js
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build decoder
+        run: sh scripts/build-openh264-decoder.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openh264-decoder
+          path: web/libopenh264/decoder.js
+          if-no-files-found: error
+
   build:
-    needs: test
+    needs: [test, openh264-decoder]
     strategy:
       fail-fast: false
       matrix:
@@ -54,6 +69,12 @@ jobs:
     - uses: actions/checkout@v5
       with:
         submodules: recursive
+
+    - name: Download OpenH264 decoder
+      uses: actions/download-artifact@v4
+      with:
+        name: openh264-decoder
+        path: web/libopenh264
   
     # Install node
     - uses: actions/setup-node@v6
@@ -80,6 +101,7 @@ jobs:
   
         npm ci
         npm run build
+        test -s dist/libopenh264/decoder.js
         mv dist static
   
         rm -rf streamer web-server

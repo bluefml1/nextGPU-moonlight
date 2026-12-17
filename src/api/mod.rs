@@ -342,6 +342,7 @@ pub fn api_service() -> impl HttpServiceFactory {
         .service(services![
             // -- Stream
             stream::start_host,
+            stream::host_events,
             stream::cancel_host,
             stream::upload_host_file,
             stream::sync_host_clipboard,

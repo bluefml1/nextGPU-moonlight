@@ -15,10 +15,11 @@ import { StreamStats } from "./stats.js"
 import { Transport, TransportShutdown } from "./transport/index.js"
 import { WebSocketTransport } from "./transport/web_socket.js"
 import { WebRTCIceMode, WebRTCTransport } from "./transport/webrtc.js"
-import { allVideoCodecs, andVideoCodecs, createSupportedVideoFormatsBits, emptyVideoCodecs, getSelectedVideoCodec, hasAnyCodec, preferH265OverAv1, VideoCodecSupport } from "./video.js"
+import { allVideoCodecs, andVideoCodecs, createSupportedVideoFormatsBits, emptyVideoCodecs, getSelectedVideoCodec, hasAnyCodec, selectCodecFallback, VideoCodecSupport } from "./video.js"
 import { FIRST_VIDEO_FRAME_EVENT } from "./video/first_frame.js"
 import { VideoRenderer } from "./video/index.js"
 import { buildVideoPipeline, VideoPipelineOptions } from "./video/pipeline.js"
+import { VideoElementRenderer } from "./video/video_element.js"
 
 export type ExecutionEnvironment = {
     main: boolean
@@ -101,6 +102,7 @@ function getVideoCodecHint(settings: Settings): VideoCodecSupport {
         videoCodecHint.H265_REXT8_444 = true
         videoCodecHint.H265_REXT10_444 = true
         videoCodecHint.AV1_MAIN8 = true
+        videoCodecHint.H264 = true
     } else if (settings.videoCodec == "av1") {
         videoCodecHint.AV1_MAIN8 = true
         videoCodecHint.AV1_MAIN10 = true
@@ -1070,7 +1072,7 @@ export class Stream implements Component {
         return normalizedServers
     }
 
-    private async connectWebRTCWithMode(mode: WebRTCIceMode, timeoutMs: number): Promise<{ transport: WebRTCTransport, connected: boolean }> {
+    private async connectWebRTCWithMode(mode: WebRTCIceMode): Promise<{ transport: WebRTCTransport, connected: boolean }> {
         const transport = new WebRTCTransport(this.logger)
         transport.onsendmessage = (message) => this.sendWsMessage({ WebRtc: message })
 
@@ -1081,6 +1083,7 @@ export class Stream implements Component {
         // Mic capture waits until after WebRTC connects — must not touch SDP/ICE.
         this.setTransport(transport)
 
+        // Wait for a real connect or close; do not abort on a wall-clock timeout.
         const connected = await new Promise<boolean>((resolve) => {
             let done = false
             const complete = (value: boolean) => {
@@ -1091,19 +1094,12 @@ export class Stream implements Component {
                 resolve(value)
             }
 
-            const timer = window.setTimeout(() => {
-                this.debugLog(`[Connect] timeout (${mode})`)
-                complete(false)
-            }, timeoutMs)
-
             transport.onconnect = () => {
                 this.debugLog(`[Connect] connected (${mode})`)
-                clearTimeout(timer)
                 complete(true)
             }
             transport.onclose = () => {
                 this.debugLog(`[Connect] closed before connect (${mode})`)
-                clearTimeout(timer)
                 this.resetKeyboardState("transport closed during negotiation")
                 complete(false)
             }
@@ -1138,14 +1134,14 @@ export class Stream implements Component {
             // Staggered direct retries before relay fallback increases UDP P2P success under CGNAT.
             this.reachedTransport = "direct"
             this.emitStartupProgress(37, "negotiate")
-            const directAttempt = await this.connectWebRTCWithMode("prefer-direct", 10000)
+            const directAttempt = await this.connectWebRTCWithMode("prefer-direct")
             transport = directAttempt.transport
             result = directAttempt.connected
 
             if (!result && !this.closed) {
                 this.debugLog("[Connect] retry direct")
                 this.emitStartupProgress(40, "negotiate")
-                const secondDirectAttempt = await this.connectWebRTCWithMode("prefer-direct", 10000)
+                const secondDirectAttempt = await this.connectWebRTCWithMode("prefer-direct")
                 transport = secondDirectAttempt.transport
                 result = secondDirectAttempt.connected
             }
@@ -1155,7 +1151,7 @@ export class Stream implements Component {
             this.debugLog("[Connect] fallback relay")
             this.reachedTransport = "relay"
             this.emitStartupProgress(43, "negotiate")
-            const relayAttempt = await this.connectWebRTCWithMode("relay-only", 10000)
+            const relayAttempt = await this.connectWebRTCWithMode("relay-only")
             transport = relayAttempt.transport
             result = relayAttempt.connected
         }
@@ -1293,15 +1289,27 @@ export class Stream implements Component {
         })
         this.debugLog(`Transport supports these video codecs: ${JSON.stringify(transportCodecSupport)}`)
 
+        let availableCodecs = andVideoCodecs(codecHint, transportCodecSupport)
+        const video = this.transport.getChannel(TransportChannelId.HOST_VIDEO)
+        if (video.type == "videotrack") {
+            const elementInfo = await VideoElementRenderer.getInfo()
+            if (elementInfo.supportedVideoCodecs) {
+                availableCodecs = andVideoCodecs(availableCodecs, elementInfo.supportedVideoCodecs)
+            }
+        }
+        const chosenCodecs = (this.settings.videoCodec == "h265" || this.settings.videoCodec == "auto")
+            ? selectCodecFallback(availableCodecs)
+            : availableCodecs
+        this.debugLog(`Codec fallback selected: ${JSON.stringify(chosenCodecs)}`)
+
         const videoSettings: VideoPipelineOptions = {
-            supportedVideoCodecs: andVideoCodecs(codecHint, transportCodecSupport),
+            supportedVideoCodecs: chosenCodecs,
             canvasRenderer: this.settings.canvasRenderer,
             forceVideoElementRenderer: this.settings.forceVideoElementRenderer,
             canvasVsync: this.settings.canvasVsync
         }
 
         let pipelineCodecSupport
-        const video = this.transport.getChannel(TransportChannelId.HOST_VIDEO)
         if (video.type == "videotrack") {
             // WebRTC track mode is expected to be the most stable path for real-time gameplay.
             // Force HTMLVideoElement renderer here to avoid canvas/frame-processor regressions
@@ -1326,7 +1334,13 @@ export class Stream implements Component {
 
             this.videoRenderer = videoRenderer
         } else if (video.type == "data") {
-            const { videoRenderer, supportedCodecs, error } = await buildVideoPipeline("data", videoSettings, this.logger)
+            // The video element renderer cannot take a data channel. Leave pipeline
+            // selection free so H.265 / AV1 Main 8 / H.264 can each find a decoder.
+            const dataVideoSettings: VideoPipelineOptions = {
+                ...videoSettings,
+                forceVideoElementRenderer: false,
+            }
+            const { videoRenderer, supportedCodecs, error } = await buildVideoPipeline("data", dataVideoSettings, this.logger)
 
             if (error) {
                 return null
@@ -1361,7 +1375,10 @@ export class Stream implements Component {
             return null
         }
 
-        return preferH265OverAv1(pipelineCodecSupport)
+        if (this.settings.videoCodec == "h265" || this.settings.videoCodec == "auto") {
+            return selectCodecFallback(pipelineCodecSupport)
+        }
+        return pipelineCodecSupport
     }
     private async createAudioPlayer(): Promise<boolean> {
         if (this.audioPlayer) {

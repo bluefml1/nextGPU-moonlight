@@ -15,7 +15,7 @@ use common::{
 };
 use log::{debug, info, warn};
 use tokio::{
-    sync::RwLock,
+    sync::{broadcast, RwLock},
     time::{sleep, timeout},
 };
 
@@ -27,6 +27,8 @@ static NEXT_STREAMER_ID: AtomicU64 = AtomicU64::new(1);
 /// After the last streamer of a host exits, the host session still counts as live for this long,
 /// so an in-page restart (bitrate change) or a page refresh doesn't rerun session prep.
 const HOST_SESSION_GRACE: Duration = Duration::from_secs(60);
+const CANCEL_EVENT_CHANNEL_CAPACITY: usize = 64;
+const SESSION_CANCEL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct RegisteredStreamer {
     stop: IpcSender<ServerIpcMessage>,
@@ -47,13 +49,71 @@ pub struct StreamSessionRegistry {
     /// Running streamer processes. Unlike `sessions` this outlives the WebSocket, which a proxy
     /// may close while the stream keeps running over WebRTC.
     streamers: Arc<RwLock<HashMap<HostId, HostStreamers>>>,
+    /// Monotonically increasing sequence bumped on every `POST /host/cancel`.
+    cancel_seq: Arc<AtomicU64>,
+    /// Priority broadcast channel for immediate client redirect regardless of page/stream state.
+    cancel_tx: broadcast::Sender<(u64, HostId)>,
+    /// Latest cancel sequence per host so reconnecting clients never miss an event.
+    host_cancel_seq: Arc<RwLock<HashMap<HostId, u64>>>,
+    /// Hosts with an active `POST /host/cancel` teardown in progress.
+    cancelling_hosts: Arc<RwLock<HashMap<HostId, usize>>>,
 }
 
 impl StreamSessionRegistry {
     pub fn new() -> Self {
+        let (cancel_tx, _) = broadcast::channel(CANCEL_EVENT_CHANNEL_CAPACITY);
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             streamers: Arc::new(RwLock::new(HashMap::new())),
+            cancel_seq: Arc::new(AtomicU64::new(0)),
+            cancel_tx,
+            host_cancel_seq: Arc::new(RwLock::new(HashMap::new())),
+            cancelling_hosts: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn subscribe_cancellations(&self) -> broadcast::Receiver<(u64, HostId)> {
+        self.cancel_tx.subscribe()
+    }
+
+    pub async fn current_cancel_seq(&self, host_id: Option<HostId>) -> u64 {
+        match host_id {
+            Some(host_id) => self
+                .host_cancel_seq
+                .read()
+                .await
+                .get(&host_id)
+                .copied()
+                .unwrap_or(0),
+            None => self.cancel_seq.load(Ordering::Acquire),
+        }
+    }
+
+    pub async fn is_cancelling(&self, host_id: Option<HostId>) -> bool {
+        let cancelling = self.cancelling_hosts.read().await;
+        match host_id {
+            Some(host_id) => cancelling.get(&host_id).copied().unwrap_or(0) > 0,
+            None => cancelling.values().any(|count| *count > 0),
+        }
+    }
+
+    pub async fn begin_host_cancel(&self, host_id: HostId) -> HostCancelGuard {
+        let mut cancelling = self.cancelling_hosts.write().await;
+        *cancelling.entry(host_id).or_insert(0) += 1;
+        HostCancelGuard {
+            registry: self.clone(),
+            host_id,
+        }
+    }
+
+    async fn end_host_cancel(&self, host_id: HostId) {
+        let mut cancelling = self.cancelling_hosts.write().await;
+        if let Some(count) = cancelling.get_mut(&host_id) {
+            if *count <= 1 {
+                cancelling.remove(&host_id);
+            } else {
+                *count -= 1;
+            }
         }
     }
 
@@ -174,27 +234,37 @@ impl StreamSessionRegistry {
         }
     }
 
-    /// Notify every open stream WebSocket for this host, then close them.
+    /// Notify every connected watcher and open stream WebSocket for this host immediately.
     pub async fn cancel_host(&self, host_id: HostId) {
+        let seq = self.cancel_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.host_cancel_seq.write().await.insert(host_id, seq);
+
+        // Broadcast first so every open browser tab (streaming or not) redirects immediately.
+        let watcher_count = self.cancel_tx.send((seq, host_id)).unwrap_or(0);
+
         let host_sessions = {
             let mut sessions = self.sessions.write().await;
             sessions.remove(&host_id)
         };
 
+        let stream_count = host_sessions.as_ref().map_or(0, HashMap::len);
+        debug!(
+            "[CancelSession]: notifying {watcher_count} event watcher(s) and {stream_count} stream client(s) for host {host_id:?} (seq={seq})"
+        );
+
         let Some(host_sessions) = host_sessions else {
             return;
         };
 
-        debug!(
-            "[CancelSession]: notifying {} stream client(s) for host {host_id:?}",
-            host_sessions.len()
-        );
-
+        let payload = serialize_json(&StreamServerMessage::SessionCancelled);
         for (_, mut session) in host_sessions {
-            if let Some(json) = serialize_json(&StreamServerMessage::SessionCancelled) {
-                let _ = session.text(json).await;
-            }
-            let _ = session.close(None).await;
+            let payload = payload.clone();
+            tokio::spawn(async move {
+                if let Some(json) = payload {
+                    let _ = timeout(SESSION_CANCEL_CLOSE_TIMEOUT, session.text(json)).await;
+                }
+                let _ = timeout(SESSION_CANCEL_CLOSE_TIMEOUT, session.close(None)).await;
+            });
         }
     }
 }
@@ -202,6 +272,21 @@ impl StreamSessionRegistry {
 impl Default for StreamSessionRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+pub struct HostCancelGuard {
+    registry: StreamSessionRegistry,
+    host_id: HostId,
+}
+
+impl Drop for HostCancelGuard {
+    fn drop(&mut self) {
+        let registry = self.registry.clone();
+        let host_id = self.host_id;
+        tokio::spawn(async move {
+            registry.end_host_cancel(host_id).await;
+        });
     }
 }
 

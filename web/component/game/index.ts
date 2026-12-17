@@ -109,14 +109,10 @@ export class Game implements Component {
 
             elements.push({
                 name: "Stop Current Session",
-                callback: async () => {
-                    const response = await apiHostCancel(this.api, { host_id: this.hostId })
-                    if (!response.success) {
-                        await showMessage("Failed to close app!")
-                    }
-
-                    const event = new ComponentEvent("ml-gamereload", this)
-                    this.divElement.dispatchEvent(event)
+                callback: () => {
+                    void apiHostCancel(this.api, { host_id: this.hostId }).catch(error => {
+                        console.error("Failed to send the session cancellation request", error)
+                    })
                 }
             })
 

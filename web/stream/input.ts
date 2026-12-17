@@ -1262,8 +1262,12 @@ export class StreamInput {
         if (areGamepadStatesEqual(entry.oldState, state)) {
             return
         }
-        entry.oldState = state
-        this.sendController(slot, state)
+        const buttonChanged = entry.oldState.buttonFlags !== state.buttonFlags
+            || entry.oldState.leftTrigger !== state.leftTrigger
+            || entry.oldState.rightTrigger !== state.rightTrigger
+        if (this.sendController(slot, state, buttonChanged)) {
+            entry.oldState = state
+        }
     }
 
     private clearVirtualControllerSlotLocal(): void {
@@ -1530,16 +1534,17 @@ export class StreamInput {
     // Values
     // - Trigger: range 0..1
     // - Stick: range -1..1
-    sendController(id: number, state: GamepadState) {
+    sendController(id: number, state: GamepadState, buttonChanged = false): boolean {
         const PACKET_SIZE_BYTES = 1 + 4 + 1 + 1 + 2 + 2 + 2 + 2;
 
         const controllerChannel = this.controllerInputs[id]
 
-        const estimatedBufferedBytes = controllerChannel?.estimatedBufferedBytes()
-        if (controllerChannel && estimatedBufferedBytes != null && estimatedBufferedBytes > PACKET_SIZE_BYTES) {
+        if (!controllerChannel) return false
+        const estimatedBufferedBytes = controllerChannel.estimatedBufferedBytes()
+        if (!buttonChanged && estimatedBufferedBytes != null && estimatedBufferedBytes > PACKET_SIZE_BYTES) {
             // Only send packets when we can handle them
             console.debug(`dropping controller packet for ${id} because the buffer amount is large enough: ${controllerChannel.estimatedBufferedBytes()}`)
-            return
+            return false
         }
 
         this.buffer.reset()
@@ -1553,7 +1558,8 @@ export class StreamInput {
         this.buffer.putI16(Math.max(-1.0, Math.min(1.0, state.rightStickX)) * I16_MAX)
         this.buffer.putI16(Math.max(-1.0, Math.min(1.0, -state.rightStickY)) * I16_MAX)
 
-        trySendChannel(this.controllerInputs[id], this.buffer)
+        trySendChannel(controllerChannel, this.buffer)
+        return true
     }
 
 }

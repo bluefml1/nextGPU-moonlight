@@ -1,20 +1,19 @@
 import "./polyfill/index.js"
 import { Api, getApi } from "./api.js";
+import { buildUrl } from "./config_.js";
+import { redirectToThankYou, startSessionCancelWatcher } from "./session_cancel_watcher.js";
 import { Component } from "./component/index.js";
 import { showErrorPopup } from "./component/error.js";
 import { InfoEvent, StartupStep, StartupTransport, Stream } from "./stream/index.js"
-import { getModalBackground, Modal, showMessage, showModal, showPrompt } from "./component/modal/index.js";
+import { getModalBackground, Modal, showMessage, showModal } from "./component/modal/index.js";
 import { getSidebarDragOffsetY, getSidebarRoot, isSidebarExtended, setSidebar, setSidebarExtended, setSidebarStyle, Sidebar } from "./component/sidebar/index.js";
 import { defaultStreamInputConfig, MouseMode, ScreenKeyboardSetVisibleEvent, StreamInputConfig, SoftwareCursorMotion } from "./stream/input.js";
 import {
-    exportAppSettingsToFile,
     getSettingsForApp,
-    importAppSettingsFromJson,
     loadStaticAppSettingsFile,
     setSettingsForApp,
 } from "./app_settings.js";
-import { Settings, StreamSettingsComponent } from "./component/settings_menu.js";
-import { setStyle as setPageStyle } from "./styles/index.js";
+import { Settings } from "./component/settings_menu.js";
 import { SelectComponent } from "./component/input.js";
 import { LogMessageType, StreamCapabilities, StreamKeys, StreamKeyModifiers } from "./api_bindings.js";
 import { ScreenKeyboard, TextEvent } from "./screen_keyboard.js";
@@ -50,7 +49,6 @@ import {
     streamLoadingTitle,
 } from "./stream_label.js"
 
-const STARTUP_ATTEMPT_LIMIT_MS = 20_000
 const RESTART_SETTLE_MS = 1_000
 const STARTUP_MAX_ATTEMPTS = 3
 const STARTUP_RETRY_PAUSE_MS = 2_500
@@ -58,21 +56,6 @@ const STARTUP_CLOSE_LIMIT_MS = 3_000
 const STARTUP_IDR_REQUEST_AFTER_MS = 5_000
 const STARTUP_CREEP_PER_SECOND = 0.3
 const STARTUP_HIDE_AFTER_CONNECTED_MS = 500
-
-/** Fail an attempt early when its current step makes no progress for this long (server timeouts are 15 s). */
-const STARTUP_STEP_STALL_MS: Record<StartupStep, number | null> = {
-    connect: 5_000,
-    appCheck: 8_000,
-    prep: 16_000,
-    clean: 16_000,
-    launchStreamer: 8_000,
-    negotiate: 8_000,
-    startStream: 8_000,
-    hostLaunch: 16_000,
-    stages: 8_000,
-    decoders: 8_000,
-    firstFrame: null,
-}
 
 const STARTUP_STEP_LABEL_KEY: Record<StartupStep, string> = {
     connect: "loading.step.connecting",
@@ -132,19 +115,7 @@ function loadPhoneStreamHudVisible(): boolean {
     } catch {
         /* ignore */
     }
-    return true
-}
-
-/** SHA-256 (hex) of the developer settings unlock password — plaintext is not shipped. */
-const DEV_SETTINGS_PASSWORD_SHA256 = "568b708d1a14fab824625a3a7db593f4ac147f37864c9bc3f7d1f8dec2246f62"
-
-async function hashUtf8Sha256Hex(text: string): Promise<string> {
-    const bytes = new TextEncoder().encode(text)
-    const digest = await crypto.subtle.digest("SHA-256", bytes)
-    return Array.from(new Uint8Array(digest), (b) => {
-        const hex = b.toString(16)
-        return hex.length === 1 ? "0" + hex : hex
-    }).join("")
+    return false
 }
 
 function isPhoneLikeDevice(): boolean {
@@ -438,9 +409,16 @@ class StreamRecoveryOverlay {
 }
 
 async function startApp() {
-    await initStreamMachineLabel()
+    const labelPromise = initStreamMachineLabel()
+
+    const queryParams = new URLSearchParams(location.search)
+    const hostIdStr = queryParams.get("hostId")
+    const parsedHostId = hostIdStr != null ? Number.parseInt(hostIdStr) : Number.NaN
 
     const api = await getApi()
+    startSessionCancelWatcher(api, Number.isFinite(parsedHostId) ? parsedHostId : undefined)
+
+    await labelPromise
 
     const rootElement = document.getElementById("root");
     if (rootElement == null) {
@@ -448,10 +426,6 @@ async function startApp() {
         return;
     }
 
-    // Get Host and App via Query
-    const queryParams = new URLSearchParams(location.search)
-
-    const hostIdStr = queryParams.get("hostId")
     const appIdStr = queryParams.get("appId")
     if (hostIdStr == null || appIdStr == null) {
         await showMessage(streamT("bootstrap.missingIds"))
@@ -459,7 +433,7 @@ async function startApp() {
         window.close()
         return
     }
-    const hostId = Number.parseInt(hostIdStr)
+    const hostId = parsedHostId
     const appId = Number.parseInt(appIdStr)
 
     await loadStaticAppSettingsFile()
@@ -583,10 +557,7 @@ class ViewerApp implements Component {
     private startupAttemptId = 0
     private startupAttempt = 1
     private startupInProgress = false
-    private attemptDeadline = 0
     private restartInFlight = false
-    /** The attempt limit restarts when the streamer launches, so session prep (bounded by its stall limit) is not counted. */
-    private attemptTimerFromLaunch = false
     /** Shown percent when the current attempt started; the attempt's own 0..100 maps into base..99. */
     private attemptBase = 0
     private attemptRealPercent = 0
@@ -614,6 +585,7 @@ class ViewerApp implements Component {
     private readonly windowResizeForQuickDock = () => {
         this.scheduleSyncSettingsQuickButtonDock()
         this.refreshSoftwareCursorClampRect()
+        this.syncFullscreenToggleButtonPosition()
     }
     private readonly sidebarBackgroundTransitionDock = (ev: Event) => {
         const te = ev as TransitionEvent
@@ -639,14 +611,12 @@ class ViewerApp implements Component {
     private statsControlsGroup: HTMLDivElement | null = null
     private fullscreenToggleButtonManualPosition = false
     private fullscreenToggleButtonDragging = false
-    private overlayHudToolbar: HTMLDivElement | null = null
     private overlayHudStatsSlot: HTMLDivElement | null = null
     private hudTrayQualityRestoreBtn: HTMLButtonElement | null = null
     private hudTrayStatsRestoreBtn: HTMLButtonElement | null = null
     private hudTrayMicBtn: HTMLButtonElement | null = null
     private hudTrayMicWrap: HTMLElement | null = null
     private hudTrayMicPanel: HTMLElement | null = null
-    private hudTrayMicHideTimer: number | null = null
     private hudTrayMicLongPressTimer: number | null = null
     private overlayHudDragHandle: HTMLDivElement | null = null
     private hudTrayDragPointerId: number | null = null
@@ -658,7 +628,10 @@ class ViewerApp implements Component {
     private hudTrayDragWasDragging = false
     private hudTrayDragSuppressClickUntilMs = 0
     /** PC-only: cursor is over the HUD tray (Stats/Quality hover reveal). */
-    private hudTrayHovered = false
+    private hudTrayBitrateOpen = false
+    private hudTrayEvents: AbortController | null = null
+    private hudTrayResizeObserver: ResizeObserver | null = null
+    private hudTrayResizeFrame: number | null = null
     /**
      * Compact toolbar pose at position A, captured when the first overlay panel opens.
      * Restored only when both Stats and Quality are closed — so both open-order flows return to A.
@@ -682,7 +655,7 @@ class ViewerApp implements Component {
     private syncSettingsQuickButtonVisibility() {
         const button = this.settingsQuickButton
         if (!button) return
-        // Hidden for end users on every device; developers open Moonlight Settings via Ctrl+Shift+Alt+L.
+        // The HUD toolbar provides the Moonlight Settings button.
         button.style.display = "none"
         this.syncMobileFabMenuVisibility()
         if (!isPhoneLikeDevice()) {
@@ -946,28 +919,14 @@ class ViewerApp implements Component {
         } else {
             button.style.display = "inline-grid"
         }
-        const statsVisible = !this.statsDiv.hidden && !this.statsClosed
-        const topBarHeight = this.statsTopBar.getBoundingClientRect().height
-        const toolbarHeight = this.overlayHudToolbar?.getBoundingClientRect().height ?? 0
-        const rowHeight = statsVisible ? topBarHeight : toolbarHeight
-        const targetSize = Math.round(Math.min(56, Math.max(28, rowHeight || 30)))
-        if (!isPhoneLikeDevice()) {
-            button.style.width = `${targetSize}px`
-            button.style.minWidth = `${targetSize}px`
-            button.style.maxWidth = `${targetSize}px`
-            button.style.height = `${targetSize}px`
-            button.style.minHeight = `${targetSize}px`
-            button.style.maxHeight = `${targetSize}px`
-            button.style.fontSize = `${Math.round(targetSize * 0.44)}px`
-        }
         if (this.fullscreenToggleButtonDragging) {
             return
         }
-        const trayWidth = tray.offsetWidth || 200
-        const trayHeight = tray.offsetHeight || targetSize
-        const viewportWidth = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0)
-        const viewportHeight = Math.max(document.documentElement.clientHeight || 0, window.innerHeight || 0)
         if (this.fullscreenToggleButtonManualPosition) {
+            const trayWidth = tray.offsetWidth || 200
+            const trayHeight = tray.offsetHeight || 30
+            const viewportWidth = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0)
+            const viewportHeight = Math.max(document.documentElement.clientHeight || 0, window.innerHeight || 0)
             const left = Number.parseFloat(tray.style.left || "0")
             const top = Number.parseFloat(tray.style.top || "0")
             const maxLeft = Math.max(8, viewportWidth - trayWidth - 8)
@@ -985,7 +944,7 @@ class ViewerApp implements Component {
     }
 
     private isBitrateHudOpen(): boolean {
-        return getSettingsForApp(this.getAppId())?.showStreamBitrateHud !== false
+        return this.hudTrayBitrateOpen && getSettingsForApp(this.getAppId()).showStreamBitrateHud !== false
     }
 
     private isStatsHudOpen(): boolean {
@@ -1136,27 +1095,18 @@ class ViewerApp implements Component {
 
     /** Show/hide Quality and Stats restore controls next to the bitrate HUD. */
     private syncHudTrayToolbarButtons(): void {
-        const s = getSettingsForApp(this.getAppId())
-        const showBitrate = s?.showStreamBitrateHud !== false
+        const showBitrate = this.isBitrateHudOpen()
         if (this.realtimeBitrateHud) {
             this.realtimeBitrateHud.root.style.display = showBitrate ? "" : "none"
         }
         if (this.overlayHudTray) {
             this.overlayHudTray.classList.toggle("video-overlay-hud-tray--bitrate-open", showBitrate)
         }
-        const eligibleQuality = !showBitrate
         const streamStats = this.getStream()?.getStats()
-        const eligibleStats = !!(streamStats && this.statsDiv.hidden)
-        // PC: reveal restore buttons on tray hover; pin the other button while one panel is open.
-        // Phone: keep eligibility-only visibility (no hover gating).
-        const pcHoverReveal = !isPhoneLikeDevice()
-        const showQuality = eligibleQuality && (!pcHoverReveal || this.hudTrayHovered || this.isStatsHudOpen())
-        const showStats = eligibleStats && (!pcHoverReveal || this.hudTrayHovered || this.isBitrateHudOpen())
-        if (this.hudTrayQualityRestoreBtn) {
-            this.hudTrayQualityRestoreBtn.style.display = showQuality ? "" : "none"
-        }
+        this.hudTrayQualityRestoreBtn?.setAttribute("aria-expanded", String(showBitrate))
         if (this.hudTrayStatsRestoreBtn) {
-            this.hudTrayStatsRestoreBtn.style.display = showStats ? "" : "none"
+            this.hudTrayStatsRestoreBtn.disabled = !streamStats
+            this.hudTrayStatsRestoreBtn.setAttribute("aria-expanded", String(this.isStatsHudOpen()))
         }
     }
 
@@ -1180,7 +1130,6 @@ class ViewerApp implements Component {
         if (!hudTray || event.button !== 0) return
         if (this.hudTrayDragPointerId !== null) return
         this.fullscreenToggleButtonDragging = true
-        this.fullscreenToggleButtonManualPosition = true
         this.hudTrayDragPointerId = event.pointerId
         this.hudTrayDragWasDragging = false
         this.hudTrayDragCaptureEl = captureEl
@@ -1189,9 +1138,6 @@ class ViewerApp implements Component {
         this.hudTrayDragStartY = event.clientY
         this.hudTrayDragOffsetX = event.clientX - rect.left
         this.hudTrayDragOffsetY = event.clientY - rect.top
-        hudTray.style.right = "auto"
-        hudTray.style.left = `${Math.round(rect.left)}px`
-        hudTray.style.top = `${Math.round(rect.top)}px`
         captureEl.setPointerCapture(event.pointerId)
         document.addEventListener("pointermove", this.onHudTrayDragPointerMove)
         document.addEventListener("pointerup", this.onHudTrayDragPointerEnd)
@@ -1214,6 +1160,7 @@ class ViewerApp implements Component {
             this.hudTrayDragWasDragging = true
         }
         if (!this.hudTrayDragWasDragging) return
+        this.fullscreenToggleButtonManualPosition = true
         const viewportWidth = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0)
         const viewportHeight = Math.max(document.documentElement.clientHeight || 0, window.innerHeight || 0)
         const trayW = hudTray.offsetWidth || 200
@@ -1256,22 +1203,76 @@ class ViewerApp implements Component {
 
         const hudTray = document.createElement("div")
         hudTray.classList.add("video-overlay-hud-tray")
-        hudTray.addEventListener("pointerenter", () => {
-            if (isPhoneLikeDevice()) return
-            this.hudTrayHovered = true
-            this.syncHudTrayToolbarButtons()
+        hudTray.id = "ml-stream-hud"
+        const phone = isPhoneLikeDevice()
+        const launcher = document.createElement("button")
+        launcher.type = "button"
+        launcher.className = "video-overlay-hud-launcher"
+        launcher.title = streamT("hud.controls")
+        launcher.setAttribute("aria-label", launcher.title)
+        launcher.setAttribute("aria-controls", hudTray.id)
+        launcher.hidden = phone
+        hudCluster.classList.toggle("video-overlay-hud-cluster--phone", phone)
+
+        let compactPosition: { left: string; top: string; right: string; manual: boolean } | null = null
+        const setTrayOpen = (open: boolean) => {
+            const anchor = open && hudTray.hidden ? launcher.getBoundingClientRect() : null
+            if (open && hudTray.hidden) {
+                compactPosition = {
+                    left: hudCluster.style.left,
+                    top: hudCluster.style.top,
+                    right: hudCluster.style.right,
+                    manual: this.fullscreenToggleButtonManualPosition,
+                }
+            }
+            if (anchor) {
+                hudCluster.classList.toggle("video-overlay-hud-cluster--expand-right",
+                    anchor.left + anchor.width / 2 < window.innerWidth / 2)
+            }
+            hudTray.hidden = !open
+            if (anchor && compactPosition?.manual) {
+                const moved = launcher.getBoundingClientRect()
+                hudCluster.style.left = `${Math.round(hudCluster.getBoundingClientRect().left + anchor.left - moved.left)}px`
+            }
+            launcher.setAttribute("aria-expanded", String(open))
+            if (!open && compactPosition) {
+                hudCluster.style.left = compactPosition.left
+                hudCluster.style.top = compactPosition.top
+                hudCluster.style.right = compactPosition.right
+                this.fullscreenToggleButtonManualPosition = compactPosition.manual
+                this.hudTrayOriginPose = null
+                compactPosition = null
+            }
             this.syncFullscreenToggleButtonPosition()
+        }
+        setTrayOpen(true)
+        launcher.addEventListener("pointerdown", (event) => {
+            if (!hudTray.hidden || event.button !== 0) return
+            this.hudTrayDragSuppressClickUntilMs = 0
+            this.startHudTrayDrag(event, launcher)
         })
-        hudTray.addEventListener("pointerleave", () => {
-            if (isPhoneLikeDevice()) return
-            this.hudTrayHovered = false
-            this.syncHudTrayToolbarButtons()
-            this.syncFullscreenToggleButtonPosition()
+        launcher.addEventListener("click", (event) => {
+            if (event.detail > 0 && Date.now() < this.hudTrayDragSuppressClickUntilMs) return
+            setTrayOpen(Boolean(hudTray.hidden))
         })
+
+        this.hudTrayEvents = new AbortController()
+        hudCluster.addEventListener("keydown", (event) => {
+            if (phone || event.key !== "Escape" || hudTray.hidden) return
+            event.preventDefault()
+            event.stopPropagation()
+            setTrayOpen(false)
+            launcher.focus()
+        })
+
         const toolbar = document.createElement("div")
         toolbar.classList.add("video-overlay-hud-tray__toolbar")
+        const bitrateRow = document.createElement("div")
+        bitrateRow.className = "video-overlay-hud-tray__bitrate"
+        bitrateRow.id = "ml-stream-hud-bitrate"
         const statsSlot = document.createElement("div")
         statsSlot.classList.add("video-overlay-hud-tray__stats")
+        statsSlot.id = "ml-stream-hud-stats"
 
         const dragHandle = document.createElement("div")
         dragHandle.className = "video-overlay-hud-tray__drag-handle"
@@ -1298,6 +1299,7 @@ class ViewerApp implements Component {
             onPendingChange: () => this.onBitrateHudPendingChange(),
             onDirtyChange: (dirty) => this.syncOverlayBitrateApplyButton(dirty),
             onCloseRequested: () => {
+                this.hudTrayBitrateOpen = false
                 const s = getSettingsForApp(this.getAppId())
                 s.showStreamBitrateHud = false
                 setSettingsForApp(this.getAppId(), s)
@@ -1329,22 +1331,20 @@ class ViewerApp implements Component {
         const qualityBtn = document.createElement("button")
         qualityBtn.type = "button"
         qualityBtn.className = "video-overlay-hud-tray__tool-btn video-overlay-hud-tray__tool-btn--quality"
-        qualityBtn.setAttribute("aria-label", "Show stream quality / bitrate control")
-        qualityBtn.title = "Show bitrate control"
         qualityBtn.textContent = streamT("hud.quality")
+        qualityBtn.setAttribute("aria-controls", bitrateRow.id)
         qualityBtn.addEventListener("click", () => {
+            this.hudTrayBitrateOpen = !this.isBitrateHudOpen()
+            if (!this.hudTrayBitrateOpen) {
+                this.refreshStreamOverlayBitrate()
+                this.restoreHudTrayOriginPoseIfIdle()
+                return
+            }
             const s = getSettingsForApp(this.getAppId())
             s.showStreamBitrateHud = true
             setSettingsForApp(this.getAppId(), s)
             this.ensureHudTrayOriginPose()
-            void this.getOverlayHudDragEl()?.offsetWidth
             this.withHudTrayEdgeAnchorsPreserved(() => {
-                // Show + expand in one turn so layout never passes through a half-open frame.
-                if (this.realtimeBitrateHud) {
-                    this.realtimeBitrateHud.root.style.display = ""
-                    this.realtimeBitrateHud.setExpanded(true)
-                }
-                this.overlayHudTray?.classList.add("video-overlay-hud-tray--bitrate-open")
                 this.refreshStreamOverlayBitrate()
             })
         })
@@ -1355,7 +1355,11 @@ class ViewerApp implements Component {
         statsBtn.setAttribute("aria-label", "Show stream stats")
         statsBtn.title = "Show stream stats"
         statsBtn.textContent = streamT("hud.stats")
-        statsBtn.addEventListener("click", () => this.reopenStreamStatsFromTray())
+        statsBtn.setAttribute("aria-controls", statsSlot.id)
+        statsBtn.addEventListener("click", () => {
+            if (this.isStatsHudOpen()) this.statsCloseButton.click()
+            else this.reopenStreamStatsFromTray()
+        })
 
         const micWrap = document.createElement("div")
         micWrap.className = "video-overlay-hud-tray__mic"
@@ -1371,9 +1375,22 @@ class ViewerApp implements Component {
 
         const micPanel = document.createElement("div")
         micPanel.className = "video-overlay-hud-tray__mic-panel"
+        micPanel.id = "ml-stream-mic-options"
         micPanel.hidden = true
         micPanel.setAttribute("role", "group")
         micPanel.setAttribute("aria-label", streamT("hud.micDspTitle"))
+        const micPanelTitle = document.createElement("div")
+        micPanelTitle.className = "video-overlay-hud-tray__mic-panel-title"
+        micPanelTitle.textContent = streamT("hud.micDspTitle")
+        micPanel.appendChild(micPanelTitle)
+
+        const micOptionsBtn = document.createElement("button")
+        micOptionsBtn.type = "button"
+        micOptionsBtn.className = "video-overlay-hud-tray__tool-btn video-overlay-hud-tray__tool-btn--mic-options"
+        micOptionsBtn.title = streamT("hud.micDspTitle")
+        micOptionsBtn.setAttribute("aria-label", micOptionsBtn.title)
+        micOptionsBtn.setAttribute("aria-controls", micPanel.id)
+        micOptionsBtn.setAttribute("aria-expanded", "false")
 
         const mkCheck = (id: string, labelKey: string) => {
             const row = document.createElement("label")
@@ -1466,10 +1483,6 @@ class ViewerApp implements Component {
         }
 
         const showMicPanel = () => {
-            if (this.hudTrayMicHideTimer != null) {
-                window.clearTimeout(this.hudTrayMicHideTimer)
-                this.hudTrayMicHideTimer = null
-            }
             const stream = this.getStream()
             const dsp = stream?.getClientMicDsp?.() ?? {
                 echoCancellation: false,
@@ -1483,28 +1496,27 @@ class ViewerApp implements Component {
             syncGainFill()
             micPanel.hidden = false
             micWrap.classList.add("video-overlay-hud-tray__mic--open")
-            requestAnimationFrame(() => positionMicPanel())
+            micOptionsBtn.setAttribute("aria-expanded", "true")
+            positionMicPanel()
         }
-        const scheduleHideMicPanel = () => {
-            if (this.hudTrayMicHideTimer != null) {
-                window.clearTimeout(this.hudTrayMicHideTimer)
-            }
-            this.hudTrayMicHideTimer = window.setTimeout(() => {
-                micPanel.hidden = true
-                micWrap.classList.remove("video-overlay-hud-tray__mic--open")
-                this.hudTrayMicHideTimer = null
-            }, 220)
+        const hideMicPanel = () => {
+            micPanel.hidden = true
+            micWrap.classList.remove("video-overlay-hud-tray__mic--open")
+            micOptionsBtn.setAttribute("aria-expanded", "false")
         }
-
-        micWrap.addEventListener("pointerenter", (e) => {
-            if (e.pointerType === "mouse" || e.pointerType === "pen") {
-                showMicPanel()
-            }
+        micOptionsBtn.addEventListener("click", () => {
+            if (micPanel.hidden) showMicPanel()
+            else hideMicPanel()
         })
-        micWrap.addEventListener("pointerleave", (e) => {
-            if (e.pointerType === "mouse" || e.pointerType === "pen") {
-                scheduleHideMicPanel()
-            }
+        document.addEventListener("pointerdown", (event) => {
+            if (!micPanel.hidden && event.target instanceof Node && !micWrap.contains(event.target)) hideMicPanel()
+        }, { capture: true, signal: this.hudTrayEvents.signal })
+        micWrap.addEventListener("keydown", (event) => {
+            if (event.key !== "Escape" || micPanel.hidden) return
+            event.preventDefault()
+            event.stopPropagation()
+            hideMicPanel()
+            micOptionsBtn.focus()
         })
         let micLongPressOpenedPanel = false
         micBtn.addEventListener("pointerdown", (e) => {
@@ -1560,6 +1572,7 @@ class ViewerApp implements Component {
         syncGainFill()
 
         micWrap.appendChild(micBtn)
+        micWrap.appendChild(micOptionsBtn)
         micWrap.appendChild(micPanel)
 
         const button = document.createElement("button")
@@ -1594,22 +1607,42 @@ class ViewerApp implements Component {
         bitrateApplyBtn.addEventListener("pointerdown", (e) => e.stopPropagation())
 
         toolbar.appendChild(dragHandle)
-        toolbar.appendChild(bitrateHud.root)
-        toolbar.appendChild(bitrateApplyBtn)
+        toolbar.appendChild(qualityBtn)
         toolbar.appendChild(micWrap)
+        const settingsBtn = document.createElement("button")
+        settingsBtn.type = "button"
+        settingsBtn.className = "video-overlay-hud-tray__tool-btn video-overlay-hud-tray__tool-btn--settings"
+        settingsBtn.title = streamT("hud.settings")
+        settingsBtn.setAttribute("aria-label", settingsBtn.title)
+        settingsBtn.setAttribute("aria-haspopup", "dialog")
+        settingsBtn.addEventListener("click", () => this.requestStreamControls())
+        toolbar.appendChild(settingsBtn)
         toolbar.appendChild(statsBtn)
         toolbar.appendChild(button)
-        toolbar.appendChild(qualityBtn)
         hudTray.appendChild(toolbar)
+        bitrateRow.appendChild(bitrateHud.root)
+        bitrateRow.appendChild(bitrateApplyBtn)
+        hudTray.appendChild(bitrateRow)
         hudTray.appendChild(statsSlot)
 
+        hudCluster.appendChild(launcher)
         hudCluster.appendChild(hudTray)
 
         this.statsControlsGroup?.appendChild(hudCluster)
         this.overlayHudCluster = hudCluster
+        if (typeof ResizeObserver !== "undefined") {
+            this.hudTrayResizeObserver = new ResizeObserver(() => {
+                if (this.hudTrayResizeFrame !== null) return
+                this.hudTrayResizeFrame = requestAnimationFrame(() => {
+                    this.hudTrayResizeFrame = null
+                    if (this.fullscreenToggleButtonManualPosition) this.syncFullscreenToggleButtonPosition()
+                    if (!micPanel.hidden) positionMicPanel()
+                })
+            })
+            this.hudTrayResizeObserver.observe(hudCluster)
+        }
         this.overlayHudTray = hudTray
         this.overlayBitrateApplyBtn = bitrateApplyBtn
-        this.overlayHudToolbar = toolbar
         this.overlayHudStatsSlot = statsSlot
         this.overlayHudDragHandle = dragHandle
         this.hudTrayQualityRestoreBtn = qualityBtn
@@ -1640,6 +1673,7 @@ class ViewerApp implements Component {
                 ? streamT("hud.micUnmute")
                 : streamT("hud.micMute")
         btn.setAttribute("aria-label", btn.title)
+        btn.setAttribute("aria-pressed", String(hasMic && !muted))
         btn.classList.toggle("video-overlay-hud-tray__tool-btn--mic-muted", muted)
         this.hudTrayMicWrap?.classList.toggle("video-overlay-hud-tray__mic--muted", muted)
         this.hudTrayMicWrap?.classList.toggle("video-overlay-hud-tray__mic--unavailable", !hasMic)
@@ -1859,8 +1893,6 @@ class ViewerApp implements Component {
         const now = performance.now()
         this.startupInProgress = true
         this.startupFailureChecksActive = true
-        this.attemptDeadline = now + STARTUP_ATTEMPT_LIMIT_MS
-        this.attemptTimerFromLaunch = false
         this.attemptBase = this.shownPercent
         this.attemptRealPercent = 0
         this.currentStep = "connect"
@@ -1890,14 +1922,6 @@ class ViewerApp implements Component {
         this.lastProgressAt = now
         const stepChanged = step !== this.currentStep
         this.currentStep = step
-        if (!this.attemptTimerFromLaunch) {
-            if (step === "prep" || step === "clean") {
-                this.attemptDeadline = Number.POSITIVE_INFINITY
-            } else if (step !== "connect" && step !== "appCheck") {
-                this.attemptTimerFromLaunch = true
-                this.attemptDeadline = now + STARTUP_ATTEMPT_LIMIT_MS
-            }
-        }
         this.attemptRealPercent = Math.max(this.attemptRealPercent, percent)
         if (step === "firstFrame" && this.decodersReadyAt == null) {
             this.decodersReadyAt = now
@@ -1938,15 +1962,6 @@ class ViewerApp implements Component {
             this.idrRequestedThisAttempt = true
             console.info("[Startup] no video frame yet, requesting a keyframe")
             this.stream?.requestVideoIdr()
-        }
-
-        if (now > this.attemptDeadline) {
-            this.onStartupAttemptFailed(`attempt over ${STARTUP_ATTEMPT_LIMIT_MS / 1000}s at ${this.currentStep}`)
-            return
-        }
-        const stallLimit = STARTUP_STEP_STALL_MS[this.currentStep]
-        if (stallLimit != null && now - this.lastProgressAt > stallLimit) {
-            this.onStartupAttemptFailed(`no progress for ${stallLimit / 1000}s at ${this.currentStep}`)
         }
     }
 
@@ -2226,12 +2241,11 @@ class ViewerApp implements Component {
                 this.lastBitrateMbps = null
             }
             this.syncHudTrayToolbarButtons()
-            this.syncFullscreenToggleButtonPosition()
         }, 500)
 
         this.recoveryOverlay = new StreamRecoveryOverlay(
             () => { void this.retryAfterConnectionIssue() },
-            () => this.requestMoonlightSettings(),
+            () => this.requestStreamControls(),
             () => { void this.exitToLibrary() },
         )
 
@@ -2356,9 +2370,14 @@ class ViewerApp implements Component {
             isPhoneLikeDevice() ? this.onSoftwareCursorMotion : null
         )
 
-        // Add app info listener; events from a replaced or failed attempt are dropped.
+        // Add app info listener; events from a replaced or failed attempt are dropped,
+        // except sessionCancelled which always redirects immediately.
         const attemptId = ++this.startupAttemptId
         this.stream.addInfoListener((event) => {
+            if (event.detail.type === "sessionCancelled") {
+                redirectToThankYou()
+                return
+            }
             if (attemptId === this.startupAttemptId) {
                 void this.onInfo(event)
             }
@@ -2381,44 +2400,33 @@ class ViewerApp implements Component {
         this.moveSidebarRootIntoStreamLayer()
     }
 
-    private openSettingsModal() {
+    private openControlsModal() {
         setSidebarExtended(false)
         const sidebarRoot = getSidebarRoot()
+        const previousFocus = document.activeElement
         sidebarRoot?.classList.add("sidebar-settings-hidden")
         this.recoveryOverlay.hide()
         this.recoveryShown = false
         const clearSidebarHide = () => {
             sidebarRoot?.classList.remove("sidebar-settings-hidden")
-        }
-        void showModal(new SettingsPanelModal(this)).then(clearSidebarHide, clearSidebarHide)
-    }
-
-    /**
-     * Only password-gated entry point for Moonlight Settings.
-     * Used by Ctrl+Shift+Alt+L, recovery overlay, and any leftover Settings UI.
-     */
-    requestMoonlightSettings() {
-        void this.promptDeveloperSettingsUnlock()
-    }
-
-    private async promptDeveloperSettingsUnlock() {
-        const pw = await showPrompt("Developer password", {
-            type: "password",
-            name: "ml-dev-settings",
-        })
-        if (pw == null || pw === "") return
-        try {
-            const digest = await hashUtf8Sha256Hex(pw)
-            if (digest !== DEV_SETTINGS_PASSWORD_SHA256) {
-                await showMessage("Incorrect password")
-                return
+            if (document.activeElement?.closest(".stream-controls-modal")) {
+                if (previousFocus instanceof HTMLElement && previousFocus.getClientRects().length > 0) {
+                    previousFocus.focus()
+                } else {
+                    this.overlayHudCluster?.querySelector<HTMLButtonElement>(".video-overlay-hud-launcher:not([hidden])")?.focus()
+                }
             }
-        } catch (e) {
-            console.warn("[Stream]: developer settings unlock hash failed", e)
-            await showMessage("Unable to verify password")
-            return
         }
-        this.openSettingsModal()
+        void showModal(new StreamControlsModal(this)).then(clearSidebarHide, clearSidebarHide)
+    }
+
+    requestStreamControls() {
+        this.openControlsModal()
+    }
+
+    applyControlSettings(settings: Pick<Settings, "controllerConfig">) {
+        Object.assign(this.settings, settings)
+        this.setInputConfig({ ...this.getInputConfig(), ...settings })
     }
 
     private async retryAfterConnectionIssue() {
@@ -2524,9 +2532,7 @@ class ViewerApp implements Component {
                 this.onStartupAttemptFailed(data.reason)
             }
         } else if (data.type === "sessionCancelled") {
-            if (this.startupInProgress) {
-                this.failStartup(streamT("log.connectionTerminated", { code: "SessionCancelled" }))
-            }
+            redirectToThankYou()
         } else if (data.type == "connectionComplete") {
             // The loading overlay and hasConnectedOnce wait for the first drawn video frame.
             this.latestConnectionState = "Connected"
@@ -2800,16 +2806,6 @@ class ViewerApp implements Component {
                 })
                 return
             }
-        }
-
-        // Ctrl+Shift+Alt+L: developer unlock for Moonlight Settings.
-        if (event.ctrlKey && event.shiftKey && event.altKey && event.code === "KeyL") {
-            event.preventDefault()
-            event.stopPropagation()
-            this.addConsumedShortcutSuppressions(event, "KeyL")
-            this.releaseAllKeys("consumed Ctrl+Shift+Alt+L developer settings shortcut")
-            this.requestMoonlightSettings()
-            return
         }
 
         // Ctrl/Cmd+Shift+V: read clipboard and send text to host (Ctrl/Cmd+V is forwarded as normal keys).
@@ -3556,6 +3552,14 @@ class ViewerApp implements Component {
             this.fullscreenToggleButtonDragging = false
         }
         this.clearBitrateApplyDismissTimer()
+        this.hudTrayEvents?.abort()
+        this.hudTrayEvents = null
+        this.hudTrayResizeObserver?.disconnect()
+        this.hudTrayResizeObserver = null
+        if (this.hudTrayResizeFrame !== null) {
+            cancelAnimationFrame(this.hudTrayResizeFrame)
+            this.hudTrayResizeFrame = null
+        }
         if (this.overlayHudCluster?.parentElement) {
             this.overlayHudCluster.parentElement.removeChild(this.overlayHudCluster)
         } else if (this.overlayHudTray?.parentElement) {
@@ -3572,17 +3576,12 @@ class ViewerApp implements Component {
         this.overlayHudTray = null
         this.overlayHudCluster = null
         this.overlayBitrateApplyBtn = null
-        this.overlayHudToolbar = null
         this.overlayHudStatsSlot = null
         this.hudTrayQualityRestoreBtn = null
         this.hudTrayStatsRestoreBtn = null
         this.hudTrayMicBtn = null
         this.hudTrayMicWrap = null
         this.hudTrayMicPanel = null
-        if (this.hudTrayMicHideTimer != null) {
-            window.clearTimeout(this.hudTrayMicHideTimer)
-            this.hudTrayMicHideTimer = null
-        }
         if (this.hudTrayMicLongPressTimer != null) {
             window.clearTimeout(this.hudTrayMicLongPressTimer)
             this.hudTrayMicLongPressTimer = null
@@ -4195,278 +4194,98 @@ class ConnectionInfoModal implements Modal<void> {
 }
 
 /** Modal that shows the Moonlight streaming settings panel (bitrate, fps, video size, etc.). */
-const SETTINGS_NAV_LABELS = [
-    "Video",
-    "Audio",
-    "Controls",
-    "Other",
-] as const
-class SettingsPanelModal implements Component, Modal<null> {
-    private wrapper = document.createElement("div")
-    private content = document.createElement("div")
-    private settingsComponent: StreamSettingsComponent
-    private app: ViewerApp
-    private panels: HTMLDivElement[]
+class StreamControlsModal implements Component, Modal<null> {
+    private readonly wrapper = document.createElement("div")
+    private resolve: (value: null) => void = () => {}
 
     constructor(app: ViewerApp) {
-        this.app = app
-        this.wrapper.classList.add("modal-settings-panel")
-        const header = document.createElement("div")
-        header.classList.add("modal-settings-panel-header")
+        const settings = getSettingsForApp(app.getAppId())
+        const wrapper = this.wrapper
+        wrapper.className = "modal-settings-panel stream-controls-modal"
+        wrapper.setAttribute("role", "dialog")
+        wrapper.setAttribute("aria-modal", "true")
+        wrapper.setAttribute("aria-labelledby", "ml-settings-title")
+
+        const header = document.createElement("header")
+        header.className = "modal-settings-panel-header"
         const title = document.createElement("h2")
-        title.innerText = "Moonlight Settings"
-        const applyButton = document.createElement("button")
-        applyButton.innerText = "Apply"
-        applyButton.addEventListener("click", () => this.onApply())
-        const closeButton = document.createElement("button")
-        closeButton.innerText = "Close"
-        closeButton.addEventListener("click", () => this.resolve(null))
-        header.appendChild(title)
-        const headerActions = document.createElement("div")
-        headerActions.classList.add("modal-settings-panel-header-actions")
-        headerActions.appendChild(applyButton)
-        headerActions.appendChild(closeButton)
-        header.appendChild(headerActions)
-        this.wrapper.appendChild(header)
+        title.id = "ml-settings-title"
+        title.textContent = streamT("hud.settings")
+        const actions = document.createElement("div")
+        actions.className = "modal-settings-panel-header-actions"
+        const apply = document.createElement("button")
+        apply.type = "submit"
+        apply.className = "modal-settings-apply"
+        apply.textContent = streamT("controls.apply")
+        apply.setAttribute("form", "ml-stream-controls-form")
+        const close = document.createElement("button")
+        close.type = "button"
+        close.textContent = streamT("controls.close")
+        close.addEventListener("click", () => this.resolve(null))
+        actions.append(apply, close)
+        header.append(title, actions)
 
-        // Stream settings UI (per-app)
-        this.settingsComponent = new StreamSettingsComponent(getSettingsForApp(this.app.getAppId()) ?? undefined)
-        this.settingsComponent.addChangeListener(() => {
-            const s = this.settingsComponent.getStreamSettings()
-            setSettingsForApp(this.app.getAppId(), s)
-            setPageStyle(s.pageStyle)
-            this.app.refreshStreamOverlayBitrate()
-        })
+        const form = document.createElement("form")
+        form.id = "ml-stream-controls-form"
+        form.className = "stream-controls-form"
 
-        // Body: sidebar + content area with 4 panels (Video includes speed test)
-        const body = document.createElement("div")
-        body.classList.add("settings-body")
-        const sidebar = document.createElement("nav")
-        sidebar.classList.add("settings-sidebar")
-
-        this.panels = []
-        for (let i = 0; i < SETTINGS_NAV_LABELS.length; i++) {
-            const panel = document.createElement("div")
-            panel.classList.add("settings-panel")
-            panel.setAttribute("data-panel", String(i))
-            if (i !== 0) panel.classList.add("settings-panel-hidden")
-            this.panels.push(panel)
-
-            const navItem = document.createElement("button")
-            navItem.type = "button"
-            navItem.classList.add("settings-nav-item")
-            if (i === 0) navItem.classList.add("settings-nav-item-video")
-            if (i === 1) navItem.classList.add("settings-nav-item-audio")
-            if (i === 2) navItem.classList.add("settings-nav-item-controls")
-            if (i === 3) navItem.classList.add("settings-nav-item-other")
-            navItem.setAttribute("data-panel", String(i))
-            navItem.innerText = SETTINGS_NAV_LABELS[i]
-            if (i === 0) navItem.classList.add("active")
-            navItem.addEventListener("click", () => this.showPanel(i))
-            sidebar.appendChild(navItem)
+        const section = (name: string) => {
+            const group = document.createElement("fieldset")
+            const heading = document.createElement("legend")
+            heading.textContent = name
+            group.appendChild(heading)
+            form.appendChild(group)
+            return group
+        }
+        const row = (group: HTMLElement, name: string, input: HTMLInputElement | HTMLSelectElement) => {
+            const label = document.createElement("label")
+            const caption = document.createElement("span")
+            caption.textContent = name
+            label.append(caption, input)
+            group.appendChild(label)
+        }
+        const checkbox = (checked: boolean) => {
+            const input = document.createElement("input")
+            input.type = "checkbox"
+            input.checked = checked
+            return input
         }
 
-        this.content.classList.add("modal-settings-panel-content", "settings-content")
+        const controller = section(streamT("controls.controller"))
+        controller.disabled = !window.isSecureContext
+        const invertAB = checkbox(settings.controllerConfig.invertAB)
+        const invertXY = checkbox(settings.controllerConfig.invertXY)
+        row(controller, streamT("controls.invertAB"), invertAB)
+        row(controller, streamT("controls.invertXY"), invertXY)
+        if (controller.disabled) {
+            const note = document.createElement("p")
+            note.textContent = streamT("controls.secureContext")
+            controller.appendChild(note)
+        }
 
-        // Speed test (integrated into Video panel)
-        const speedtestContainer = document.createElement("div")
-        speedtestContainer.classList.add("settings-panel-inner")
-
-        const speedtestTitle = document.createElement("h3")
-        speedtestTitle.classList.add("settings-section-title")
-        speedtestTitle.innerText = "Connection Speed Test"
-        speedtestContainer.appendChild(speedtestTitle)
-
-        const speedtestButton = document.createElement("button")
-        speedtestButton.innerText = "Run Speed Test"
-        speedtestContainer.appendChild(speedtestButton)
-
-        const speedtestResult = document.createElement("div")
-        speedtestResult.innerText = "Speed test not run yet."
-        speedtestResult.classList.add("settings-speedtest-result")
-        speedtestContainer.appendChild(speedtestResult)
-
-        speedtestButton.addEventListener("click", async () => {
-            speedtestButton.disabled = true
-            speedtestResult.innerText = "Running speed test… This may take some time."
-
-            try {
-                // Clear old resource timings so getEntriesByName() can find speed-test entries (avoids transferSize undefined)
-                if (typeof performance !== "undefined" && performance.clearResourceTimings) {
-                    performance.clearResourceTimings()
+        form.addEventListener("submit", (event) => {
+            event.preventDefault()
+            const current = getSettingsForApp(app.getAppId())
+            if (!controller.disabled) {
+                current.controllerConfig = {
+                    ...current.controllerConfig,
+                    invertAB: invertAB.checked,
+                    invertXY: invertXY.checked,
                 }
-                const module = await import("@cloudflare/speedtest")
-                const SpeedTestCtor = (module as any).default ?? module
-                // Omit packetLoss step to avoid CORS: turn-creds only allows speed.cloudflare.com
-                const measurementsNoPacketLoss = [
-                    { type: "latency", numPackets: 1 },
-                    { type: "download", bytes: 1e5, count: 1, bypassMinDuration: true },
-                    { type: "latency", numPackets: 20 },
-                    { type: "download", bytes: 1e5, count: 9 },
-                    { type: "download", bytes: 1e6, count: 8 },
-                    { type: "upload", bytes: 1e5, count: 8 },
-                    { type: "upload", bytes: 1e6, count: 6 },
-                    { type: "download", bytes: 1e7, count: 6 },
-                    { type: "upload", bytes: 1e7, count: 4 },
-                    { type: "download", bytes: 2.5e7, count: 4 },
-                    { type: "upload", bytes: 2.5e7, count: 4 },
-                    { type: "download", bytes: 1e8, count: 3 },
-                    { type: "upload", bytes: 5e7, count: 3 },
-                    { type: "download", bytes: 2.5e8, count: 2 },
-                ]
-                const test = new (SpeedTestCtor as any)({ autoStart: false, measurements: measurementsNoPacketLoss })
-
-                ;(test as any).onFinish = (results: any) => {
-                    try {
-                        const down = results.getDownloadBandwidth && results.getDownloadBandwidth()
-                        const up = results.getUploadBandwidth && results.getUploadBandwidth()
-                        const latency = results.getUnloadedLatency && results.getUnloadedLatency()
-
-                        const lines: string[] = []
-                        if (down != null) {
-                            lines.push(`Download: ${(down / 1e6).toFixed(2)} Mbps`)
-                        }
-                        if (up != null) {
-                            lines.push(`Upload: ${(up / 1e6).toFixed(2)} Mbps`)
-                        }
-                        if (latency != null) {
-                            lines.push(`Latency: ${latency.toFixed(1)} ms`)
-                        }
-
-                        // Calculate a recommended Moonlight bitrate and video preset from download+latency.
-                        if (down != null) {
-                            const downloadMbps = down / 1e6
-                            let usable = downloadMbps * 0.35
-
-                            if (latency != null && latency > 80) {
-                                usable *= 0.7
-                            }
-
-                            // Clamp to [10, 70] Mbps and snap to nearest 10 Mbps tier
-                            usable = Math.max(10, Math.min(usable, 70))
-                            const tierMbps = Math.round(usable / 10) * 10
-                            let presetText: string
-
-                            if (tierMbps < 20) {
-                                presetText = "1280 x 720 | HD | 60 FPS"
-                            } else if (tierMbps < 40) {
-                                presetText = "1920 x 1080 | FHD | 30 FPS"
-                            } else {
-                                presetText = "1920 x 1080 | FHD | 60 FPS"
-                            }
-
-                            lines.push(`Recommended video: ${presetText} | ${tierMbps.toFixed(0)} Mbps`)
-                            ;(window as any).mlLastSpeedtestTierMbps = tierMbps
-                        }
-
-                        if (lines.length === 0) {
-                            lines.push("Speed test finished, but no metrics were available.")
-                        }
-
-                        speedtestResult.innerText = lines.join("\n")
-                    } catch (e) {
-                        speedtestResult.innerText = "Speed test finished, but results could not be read."
-                    } finally {
-                        speedtestButton.disabled = false
-                    }
-                }
-
-                ;(test as any).onError = (error: any) => {
-                    const message = typeof error === "string"
-                        ? error
-                        : (error && error.message) || "Unknown error"
-                    const isTransferSize = /transferSize/i.test(String(message))
-                    const hint = isTransferSize
-                        ? " Try refreshing the page and run the test again, or run a full test at speed.cloudflare.com."
-                        : ""
-                    speedtestResult.innerText = "Speed test failed: " + message + hint
-                    speedtestButton.disabled = false
-                }
-
-                ;(test as any).play()
-            } catch (e: any) {
-                speedtestResult.innerText = "Failed to start speed test: " + (e?.message ?? String(e))
-                speedtestButton.disabled = false
             }
+            setSettingsForApp(app.getAppId(), current)
+            app.applyControlSettings({
+                controllerConfig: current.controllerConfig,
+            })
+            this.resolve(null)
         })
-
-        // Panel 0: Video (speed test + video settings)
-        const sectionDivs = this.settingsComponent.divElement.querySelectorAll<HTMLDivElement>(".settings-section")
-        this.panels[0].appendChild(speedtestContainer)
-        this.panels[0].appendChild(sectionDivs[1])
-
-        // Panels 1–3: audio, controls (mouse+controller), other
-        this.panels[1].appendChild(sectionDivs[2])
-        this.panels[2].appendChild(sectionDivs[3])
-        this.panels[2].appendChild(sectionDivs[4])
-        this.panels[3].appendChild(sectionDivs[5])
-
-        // Per-app settings export/import (dist)
-        const fileSection = document.createElement("div")
-        fileSection.classList.add("settings-panel-inner")
-        const fileTitle = document.createElement("h3")
-        fileTitle.classList.add("settings-section-title")
-        fileTitle.innerText = "Per-app settings file"
-        fileSection.appendChild(fileTitle)
-        const exportBtn = document.createElement("button")
-        exportBtn.innerText = "Export app_settings.json"
-        exportBtn.style.marginRight = "0.5rem"
-        exportBtn.addEventListener("click", () => exportAppSettingsToFile())
-        fileSection.appendChild(exportBtn)
-        const importBtn = document.createElement("button")
-        importBtn.innerText = "Import from file"
-        const importInput = document.createElement("input")
-        importInput.type = "file"
-        importInput.accept = "application/json,.json"
-        importInput.style.display = "none"
-        importInput.addEventListener("change", () => {
-            const file = importInput.files?.[0]
-            if (file) {
-                const reader = new FileReader()
-                reader.onload = () => {
-                    const text = reader.result as string
-                    if (text) importAppSettingsFromJson(text)
-                    importInput.value = ""
-                }
-                reader.readAsText(file)
-            }
-        })
-        importBtn.addEventListener("click", () => importInput.click())
-        fileSection.appendChild(importBtn)
-        fileSection.appendChild(importInput)
-        this.panels[3].appendChild(fileSection)
-
-        for (let i = 0; i < SETTINGS_NAV_LABELS.length; i++)
-            this.content.appendChild(this.panels[i])
-        body.appendChild(sidebar)
-        body.appendChild(this.content)
-        this.wrapper.appendChild(body)
-
-        // Event target must stay in DOM (hidden) for component events
-        this.settingsComponent.divElement.classList.add("settings-event-target")
-        this.settingsComponent.divElement.setAttribute("aria-hidden", "true")
-        this.wrapper.appendChild(this.settingsComponent.divElement)
-    }
-
-    private showPanel(index: number) {
-        this.panels.forEach((panel, i) => {
-            panel.classList.toggle("settings-panel-hidden", i !== index)
-        })
-        this.wrapper.querySelectorAll<HTMLButtonElement>(".settings-nav-item").forEach((item, i) => {
-            item.classList.toggle("active", i === index)
+        wrapper.append(header, form)
+        wrapper.addEventListener("keydown", (event) => {
+            if (event.key !== "Escape") return
+            event.stopPropagation()
+            this.resolve(null)
         })
     }
-
-    private async onApply(): Promise<void> {
-        const settings = this.settingsComponent.getStreamSettings()
-        setSettingsForApp(this.app.getAppId(), settings)
-        setPageStyle(settings.pageStyle)
-        this.app.refreshStreamOverlayBitrate()
-        this.resolve(null)
-        await this.app.restartStreamWithNewSettings(settings)
-    }
-
-    private resolve: (value: null) => void = () => {}
 
     mount(parent: Element): void {
         parent.appendChild(this.wrapper)
@@ -4479,11 +4298,11 @@ class SettingsPanelModal implements Component, Modal<null> {
     onFinish(signal: AbortSignal): Promise<null> {
         return new Promise<null>((resolve) => {
             this.resolve = resolve
-            signal.addEventListener("abort", () => resolve(null))
+            signal.addEventListener("abort", () => resolve(null), { once: true })
+            this.wrapper.querySelector("select")?.focus()
         })
     }
 }
-
 /** Inline SVG icon: cursor hidden (circle + slash) */
 function getIconHideCursor(): SVGSVGElement {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg")
@@ -4639,8 +4458,7 @@ class ViewerSidebar implements Component, Sidebar {
         document.body.appendChild(this.uploadDoneAnnouncementButton)
 
         const openSettings = () => {
-            // Always password-gated — never open SettingsPanelModal directly from UI.
-            this.app.requestMoonlightSettings()
+            this.app.requestStreamControls()
         }
 
         // ---- Mode selection view (tier 1) ----

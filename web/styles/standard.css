@@ -3188,114 +3188,9 @@ canvas.video-stream {
     align-content: flex-start;
 }
 
-/* Strip + detail flatten into toolbar flex so Apply/Stats/Fullscreen sit on the strip row */
-.video-overlay-hud-tray__toolbar .ml-rt-bitrate {
-    display: contents;
-}
-
-.video-overlay-hud-tray__toolbar .video-overlay-hud-tray__drag-handle {
-    order: 0;
-    align-self: center;
-    height: 30px;
-    min-height: 30px;
-}
-
-.video-overlay-hud-tray__toolbar .ml-rt-bitrate__strip {
-    flex: 0 0 auto;
-    order: 1;
-}
-
-/* Keep strip + Stats + fullscreen on one row when bitrate panel is open */
-.video-overlay-hud-tray--bitrate-open .ml-rt-bitrate__strip {
-    flex: 1 1 auto;
-    min-width: 0;
-    max-width: calc(100% - 128px);
-}
-
-.video-overlay-hud-tray--bitrate-open .ml-rt-bitrate__track-wrap {
-    flex: 1 1 56px;
-    width: auto;
-    min-width: 56px;
-    max-width: 88px;
-}
-
-.video-overlay-hud-tray--bitrate-open .video-overlay-hud-tray__tool-btn--stats,
-.video-overlay-hud-tray--bitrate-open .video-fullscreen-toggle-btn,
-.video-overlay-hud-tray--bitrate-open .video-overlay-bitrate-apply {
-    flex: 0 0 auto;
-}
-
 .video-overlay-hud-tray__toolbar .video-overlay-hud-tray__mic {
-    order: 11;
-    flex: 0 0 auto;
     position: relative;
-}
-
-.video-overlay-hud-tray__toolbar .video-overlay-bitrate-apply {
-    order: 12;
     flex: 0 0 auto;
-}
-
-.video-overlay-hud-tray__toolbar .video-overlay-hud-tray__tool-btn--stats {
-    order: 13;
-}
-
-.video-overlay-hud-tray__toolbar .video-fullscreen-toggle-btn {
-    order: 14;
-}
-
-.video-overlay-hud-tray__toolbar .video-overlay-hud-tray__tool-btn--quality {
-    order: 15;
-}
-
-.video-overlay-hud-tray__toolbar .ml-rt-bitrate:not(.ml-rt-bitrate--expanded) .ml-rt-bitrate__detail {
-    flex: 0 0 0;
-    width: 0;
-    min-width: 0;
-    max-width: 0;
-    overflow: hidden;
-}
-
-.video-overlay-hud-tray__toolbar .ml-rt-bitrate--expanded .ml-rt-bitrate__detail {
-    /* width:0 + min-width:100% = fill row without contributing intrinsic width (stops text from widening tray) */
-    flex: 1 1 100%;
-    flex-basis: 100%;
-    order: 20;
-    width: 0;
-    min-width: 100%;
-    max-width: 100%;
-    align-self: stretch;
-}
-
-/* No Apply: push Stats (or Fullscreen) into the strip-row gap */
-.video-overlay-hud-tray__toolbar:not(:has(.video-overlay-bitrate-apply:not([hidden])))
-    .video-overlay-hud-tray__tool-btn--stats:not([style*="none"]) {
-    margin-left: auto;
-}
-
-.video-overlay-hud-tray__toolbar:not(:has(.video-overlay-bitrate-apply:not([hidden])))
-    .video-fullscreen-toggle-btn {
-    margin-left: auto;
-}
-
-.video-overlay-hud-tray__toolbar:not(:has(.video-overlay-bitrate-apply:not([hidden]))):has(
-        .video-overlay-hud-tray__tool-btn--stats:not([style*="none"])
-    )
-    .video-fullscreen-toggle-btn {
-    margin-left: 0;
-}
-
-/* Apply visible: sit in the gap, then Stats + Fullscreen */
-.video-overlay-hud-tray__toolbar:has(.video-overlay-bitrate-apply:not([hidden]))
-    .video-overlay-bitrate-apply {
-    margin-left: auto;
-}
-
-.video-overlay-hud-tray__toolbar:has(.video-overlay-bitrate-apply:not([hidden]))
-    .video-overlay-hud-tray__tool-btn--stats:not([style*="none"]),
-.video-overlay-hud-tray__toolbar:has(.video-overlay-bitrate-apply:not([hidden]))
-    .video-fullscreen-toggle-btn {
-    margin-left: 0;
 }
 
 .video-overlay-hud-tray__stats {
@@ -3358,6 +3253,102 @@ canvas.video-stream {
 
 .video-overlay-hud-tray__tool-btn:hover {
     background: rgba(255, 255, 255, 0.14);
+}
+
+.video-overlay-hud-tray__tool-btn--settings {
+    width: 30px;
+    padding: 0;
+    display: inline-grid;
+    place-items: center;
+}
+
+.video-overlay-hud-tray__tool-btn--settings::before {
+    content: "";
+    width: 16px;
+    height: 16px;
+    background: currentColor;
+    mask: url("../resources/settings-gear.svg") center / contain no-repeat;
+}
+
+.video-overlay-hud-cluster {
+    flex-direction: column;
+    align-items: flex-end;
+    max-width: calc(100vw - 24px);
+}
+
+.video-overlay-hud-launcher {
+    flex: none;
+    width: 36px;
+    height: 36px;
+    margin: 0;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 8px;
+    background: #ffffff url("../resources/sidebar-button-icon.png") center / 30px no-repeat;
+    opacity: 1;
+    cursor: pointer;
+    touch-action: manipulation;
+    transition: opacity 120ms ease;
+}
+
+.video-overlay-hud-launcher[aria-expanded="false"] {
+    cursor: grab;
+    touch-action: none;
+}
+
+.video-overlay-hud-launcher[aria-expanded="false"]:active {
+    cursor: grabbing;
+}
+
+.video-overlay-hud-launcher:hover,
+.video-overlay-hud-launcher:focus-visible,
+.video-overlay-hud-launcher[aria-expanded="true"] {
+    opacity: 1;
+}
+
+.video-overlay-hud-launcher[hidden],
+.video-overlay-hud-cluster .video-overlay-hud-tray[hidden],
+.video-overlay-hud-tray:not(.video-overlay-hud-tray--bitrate-open) .video-overlay-hud-tray__bitrate {
+    display: none;
+}
+
+.video-overlay-hud-tray__toolbar {
+    padding: 6px 8px;
+}
+
+.video-overlay-hud-tray__bitrate {
+    box-sizing: border-box;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 6px 8px;
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.video-overlay-hud-tray__bitrate .ml-rt-bitrate {
+    display: contents;
+}
+
+.video-overlay-hud-tray__bitrate .ml-rt-bitrate__strip {
+    flex: 1 1 220px;
+    min-width: 0;
+    max-width: 100%;
+}
+
+.video-overlay-hud-tray__bitrate .ml-rt-bitrate__detail {
+    order: 1;
+}
+
+.video-overlay-hud-tray__tool-btn[aria-expanded="true"] {
+    border-color: rgba(255, 255, 255, 0.52);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .video-overlay-hud-launcher {
+        transition: none;
+    }
 }
 
 .video-overlay-hud-tray__tool-btn--mic {
@@ -3622,11 +3613,6 @@ canvas.video-stream {
     min-height: 30px !important;
     max-height: 30px !important;
     font-size: 14px !important;
-}
-
-/* Realtime bitrate HUD — match minimized stats topbar height (30px row) */
-.video-overlay-hud-tray__toolbar .ml-rt-bitrate__strip {
-    max-width: min(420px, calc(100vw - 200px));
 }
 
 .ml-rt-bitrate {
@@ -4348,19 +4334,19 @@ canvas.video-stream {
 
 /* On-screen keyboard */
 .ml-screen-keyboard {
-    --kb-gap: clamp(4px, 0.9vw, 8px);
+    --kb-gap: clamp(2px, 0.6vw, 6px);
     --kb-key-height: clamp(38px, 5.8dvh, 46px);
     --kb-key-font-size: clamp(12px, 1.55dvh, 15px);
     --kb-key-font-size-small: clamp(11px, 1.4dvh, 13px);
-    --kb-shell-max-width: min(920px, calc(100vw - 4px - env(safe-area-inset-left) - env(safe-area-inset-right)));
-    --kb-shell-max-height: min(44dvh, 360px);
+    --kb-shell-max-width: min(760px, calc(100vw - 4px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+    --kb-shell-max-height: min(54dvh, 350px);
     position: fixed;
     left: 0;
     right: 0;
     bottom: 0;
     z-index: 100120;
     display: none;
-    padding: 0 2px max(2px, env(safe-area-inset-bottom, 0px));
+    padding: 0 max(2px, env(safe-area-inset-right, 0px)) max(2px, env(safe-area-inset-bottom, 0px)) max(2px, env(safe-area-inset-left, 0px));
     background: transparent;
     box-shadow: none;
     box-sizing: border-box;
@@ -4369,10 +4355,10 @@ canvas.video-stream {
 .ml-screen-keyboard-shell {
     width: min(100%, var(--kb-shell-max-width));
     margin: 0 auto;
-    background: color-mix(in srgb, var(--bg-2, #000d18) 78%, rgba(0, 0, 0, 0.62));
-    border: 1px solid color-mix(in srgb, var(--accent-cyan-2, #00d4ff) 40%, rgba(255, 255, 255, 0.18));
-    border-radius: 16px;
-    padding: 4px;
+    background: #141518;
+    border: 1px solid #373a40;
+    border-radius: 12px;
+    padding: 6px;
     box-sizing: border-box;
     max-height: var(--kb-shell-max-height);
     overflow: auto;
@@ -4381,15 +4367,20 @@ canvas.video-stream {
 .ml-screen-keyboard-header {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    margin-bottom: 4px;
+    gap: 4px;
+    margin-bottom: 6px;
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: #141518;
 }
 
 .ml-screen-keyboard-close {
     flex: 0 0 auto;
     margin: 0;
-    padding: 4px 10px;
+    min-width: 40px;
+    min-height: 36px;
+    padding: 4px 8px;
     border: none;
     border-radius: 8px;
     background: transparent;
@@ -4408,9 +4399,22 @@ canvas.video-stream {
     opacity: 0.85;
 }
 
-.ml-screen-keyboard-caps {
-    font: 600 12px system-ui, sans-serif;
-    color: var(--text-2, #ffffff);
+.ml-screen-keyboard-drag {
+    flex: 1 1 24px;
+    min-width: 24px;
+    min-height: 36px;
+    display: grid;
+    place-items: center;
+    cursor: grab;
+    touch-action: none;
+}
+
+.ml-screen-keyboard-drag::before {
+    content: "";
+    width: 20px;
+    height: 3px;
+    border-radius: 2px;
+    background: #777b83;
 }
 
 .ml-screen-keyboard-mode-switcher {
@@ -4420,13 +4424,14 @@ canvas.video-stream {
 
 .ml-screen-keyboard-mode-btn {
     margin: 0;
-    padding: 4px 10px;
+    min-height: 36px;
+    padding: 4px 8px;
     border: 1px solid rgba(255, 255, 255, 0.15);
     border-radius: 6px;
     background: transparent;
     font: 600 11px system-ui, sans-serif;
-    color: var(--text-2, #ffffff);
-    opacity: 0.6;
+    color: #f2f3f5;
+    opacity: 0.8;
     cursor: pointer;
     transition: all 0.15s ease;
     touch-action: manipulation;
@@ -4444,17 +4449,16 @@ canvas.video-stream {
     color: var(--accent-cyan-light, #00ffff);
 }
 
-.ml-screen-keyboard-mode {
-    font: 600 12px system-ui, sans-serif;
-    color: var(--accent-cyan-2, #00d4ff);
-    margin-left: auto;
-}
-
 .ml-screen-keyboard-modifier {
     font: 600 12px system-ui, sans-serif;
     color: var(--accent-cyan-light, #00ffff);
-    margin-left: 8px;
-    padding: 2px 8px;
+    min-height: 36px;
+    margin: 0;
+    border: 0;
+    padding: 2px 4px;
+    max-width: 26%;
+    overflow: hidden;
+    text-overflow: ellipsis;
     background: color-mix(in srgb, var(--accent-cyan-2, #00d4ff) 20%, transparent);
     border-radius: 4px;
     opacity: 0;
@@ -4486,7 +4490,7 @@ canvas.video-stream {
 }
 
 .ml-screen-keyboard-row--symbol {
-    grid-template-columns: repeat(12, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
 }
 
 .ml-screen-keyboard-row--bottom {
@@ -4498,7 +4502,7 @@ canvas.video-stream {
 }
 
 .ml-screen-keyboard-row--modifiers {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(8, minmax(0, 1fr));
 }
 
 .ml-screen-keyboard-row--nav {
@@ -4520,14 +4524,14 @@ canvas.video-stream {
 .ml-screen-keyboard .ml-screen-key {
     margin: 0 !important;
     min-width: 0;
-    min-height: 40px;
+    min-height: 0;
     height: var(--kb-key-height);
     border-radius: clamp(8px, 1.1vw, 10px);
     border: 1px solid rgba(255, 255, 255, 0.12);
-    background: color-mix(in srgb, var(--bg-2, #000d18) 74%, rgba(255, 255, 255, 0.05));
-    color: var(--text-2, #ffffff);
+    background: #25272c;
+    color: #f2f3f5;
     font: 600 var(--kb-key-font-size) system-ui, sans-serif;
-    padding: 0 clamp(4px, 1.4vw, 10px);
+    padding: 0 2px;
     line-height: 1;
     white-space: nowrap;
     display: flex;
@@ -4537,7 +4541,6 @@ canvas.video-stream {
     overflow: hidden;
     text-overflow: clip;
     touch-action: manipulation;
-    box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.32), 0 0 8px rgba(0, 212, 255, 0.05);
     transition: transform 0.06s ease, box-shadow 0.08s ease, background-color 0.08s ease, border-color 0.08s ease;
 }
 
@@ -4546,13 +4549,12 @@ canvas.video-stream {
 }
 
 .ml-screen-keyboard .ml-screen-key--emphasized {
-    border-color: color-mix(in srgb, var(--accent-cyan-2, #00d4ff) 52%, rgba(255, 255, 255, 0.20));
-    background: color-mix(in srgb, var(--accent-cyan-2, #00d4ff) 16%, var(--bg-2, #000d18));
+    border-color: #4a4d54;
+    background: #34373e;
 }
 
 .ml-screen-keyboard .ml-screen-key.is-pressed {
     transform: translateY(1px) scale(0.985);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 0 14px rgba(0, 212, 255, 0.20);
     border-color: color-mix(in srgb, var(--accent-cyan-light, #00ffff) 55%, rgba(255, 255, 255, 0.2));
     background: color-mix(in srgb, var(--accent-cyan-2, #00d4ff) 24%, var(--bg-2, #000d18));
 }
@@ -4573,7 +4575,7 @@ canvas.video-stream {
         --kb-key-height: clamp(32px, 8dvh, 38px);
         --kb-key-font-size: clamp(11px, 2.6dvh, 13px);
         --kb-key-font-size-small: clamp(10px, 2.2dvh, 12px);
-        --kb-shell-max-height: min(72dvh, 280px);
+        --kb-shell-max-height: min(80dvh, 280px);
         padding-top: 0;
         padding-bottom: max(2px, env(safe-area-inset-bottom, 0px));
     }
@@ -5319,20 +5321,24 @@ canvas.video-stream {
 .ml-modifier-popup {
     position: fixed;
     z-index: 100130;
-    background: var(--bg-2, #1a1a2e);
-    border: 1px solid var(--accent, #00d4ff);
+    background: #141518;
+    border: 1px solid #373a40;
     border-radius: 10px;
     box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
-    min-width: 280px;
-    overflow: hidden;
+    width: min(400px, calc(100vw - 16px));
+    max-height: calc(100dvh - 16px);
+    box-sizing: border-box;
+    overflow: auto;
 }
 
 .ml-modifier-popup-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 8px 12px;
-    background: color-mix(in srgb, var(--accent, #00d4ff) 15%, var(--bg-2, #1a1a2e));
+    padding: 6px;
+    gap: 4px;
+    flex-wrap: wrap;
+    background: #25272c;
     border-bottom: 1px solid color-mix(in srgb, var(--accent, #00d4ff) 30%, rgba(255, 255, 255, 0.1));
 }
 
@@ -5397,7 +5403,7 @@ canvas.video-stream {
 
 .ml-popup-row {
     display: grid;
-    grid-template-columns: repeat(10, 1fr);
+    grid-template-columns: repeat(10, minmax(0, 1fr));
     gap: 4px;
 }
 

@@ -17,9 +17,9 @@
   "scripts": {
     "dev": "npm run generate-bindings && npm-watch build-light",
     "build": "npm run generate-bindings && npm run build-light",
-    "build-light": "tsc && npm run copy-static",
+    "build-light": "node scripts/ensure-openh264-decoder.mjs && tsc && npm run copy-static",
     "generate-bindings": "cargo test export_bindings --package common",
-    "copy-static": "cpx \"web/**/*.{html,json,css,svg,png,js,wasm,woff2}\" dist/"
+    "copy-static": "cpx \"web/**/*.{html,json,css,svg,png,webp,js,wasm,woff2}\" dist/"
   },
   "license": "GPL-3.0-or-later",
   "private": "true",

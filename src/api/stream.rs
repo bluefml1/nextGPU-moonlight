@@ -10,8 +10,8 @@ use std::{
 };
 
 use actix_web::{
-    Error, HttpRequest, HttpResponse, get, post, rt as actix_rt,
-    web::{Data, Json, Payload},
+    Error, HttpRequest, HttpResponse, get, http::header, post, rt as actix_rt,
+    web::{Data, Json, Payload, Query},
 };
 use actix_ws::{Closed, Message, Session};
 use common::{
@@ -24,12 +24,13 @@ use common::{
 };
 use futures::StreamExt;
 use log::{debug, error, info, warn};
+use serde::Deserialize;
 use tokio::{
     fs::{self, File},
     io::AsyncWriteExt,
     process::Command,
     spawn,
-    sync::watch,
+    sync::{broadcast, watch},
     time::{interval, sleep, timeout},
 };
 use tracing::{Level, instrument, span};
@@ -577,52 +578,185 @@ async fn send_ws_message(sender: &mut Session, message: StreamServerMessage) -> 
     sender.text(json).await
 }
 
+#[derive(Deserialize)]
+pub struct HostEventsQuery {
+    host_id: Option<u32>,
+    since: Option<u64>,
+}
+
+/// Priority event WebSocket so every open Moonlight tab redirects immediately on `POST /host/cancel`,
+/// regardless of whether a stream is active, loading, on the profile gate, errored, or idle.
+#[get("/host/events")]
+pub async fn host_events(
+    web_app: Data<App>,
+    _user: AuthenticatedUser,
+    query: Query<HostEventsQuery>,
+    request: HttpRequest,
+    payload: Payload,
+) -> Result<HttpResponse, Error> {
+    let (response, mut session, mut stream) = actix_ws::handle(&request, payload)?;
+    let filter_host_id = query.host_id.map(HostId);
+    let since = query.since;
+    let registry = web_app.stream_sessions().clone();
+
+    actix_rt::spawn(async move {
+        // Subscribe BEFORE inspecting current sequence/in-flight state so no cancel can slip through.
+        let mut cancel_rx = registry.subscribe_cancellations();
+        let current_seq = registry.current_cancel_seq(filter_host_id).await;
+        let cancelling = registry.is_cancelling(filter_host_id).await;
+
+        if cancelling || since.is_some_and(|prev| current_seq > prev) {
+            let msg = serde_json::json!({
+                "type": "sessionCancelled",
+                "host_id": filter_host_id.map(|id| id.0),
+                "seq": current_seq,
+            });
+            let _ = session.text(msg.to_string()).await;
+            let _ = session.close(None).await;
+            return;
+        }
+
+        let ready = serde_json::json!({
+            "type": "ready",
+            "seq": current_seq,
+        });
+        if session.text(ready.to_string()).await.is_err() {
+            return;
+        }
+
+        let mut last_seq = current_seq;
+        let mut keepalive = interval(WS_KEEPALIVE_INTERVAL);
+        keepalive.tick().await;
+
+        loop {
+            tokio::select! {
+                recv = cancel_rx.recv() => {
+                    match recv {
+                        Ok((seq, cancelled_host_id)) => {
+                            if filter_host_id.is_none() || filter_host_id == Some(cancelled_host_id) {
+                                let msg = serde_json::json!({
+                                    "type": "sessionCancelled",
+                                    "host_id": cancelled_host_id.0,
+                                    "seq": seq,
+                                });
+                                let _ = session.text(msg.to_string()).await;
+                                let _ = session.close(None).await;
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let latest_seq = registry.current_cancel_seq(filter_host_id).await;
+                            if latest_seq > last_seq {
+                                let msg = serde_json::json!({
+                                    "type": "sessionCancelled",
+                                    "host_id": filter_host_id.map(|id| id.0),
+                                    "seq": latest_seq,
+                                });
+                                let _ = session.text(msg.to_string()).await;
+                                let _ = session.close(None).await;
+                                break;
+                            }
+                            last_seq = latest_seq;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = keepalive.tick() => {
+                    if session.ping(b"").await.is_err() {
+                        break;
+                    }
+                }
+                incoming = stream.recv() => {
+                    match incoming {
+                        Some(Ok(Message::Ping(bytes))) => {
+                            if session.pong(&bytes).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Pong(_))) => {}
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(response)
+}
+
 /// Ends the host app session and runs `cancelSession.ps1` to wipe the rental user.
 /// Sunshine `endSession.ps1` may also run on disconnect from `cancel_app()`.
 /// Only invoked by an explicit client `POST /host/cancel` — never from `startSession` or stream teardown.
 #[post("/host/cancel")]
 pub async fn cancel_host(
+    req: HttpRequest,
     web_app: Data<App>,
     mut user: AuthenticatedUser,
     Json(request): Json<PostCancelRequest>,
-) -> Result<Json<PostCancelResponse>, AppError> {
+) -> Result<HttpResponse, AppError> {
     let host_id = HostId(request.host_id);
+    // Check access before acknowledging or scheduling cancellation.
+    let mut host = user.host(host_id).await?;
+    let wants_json = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|accept| accept.to_str().ok())
+        .is_some_and(|accept| accept.trim().eq_ignore_ascii_case("application/json"));
+    let location = format!(
+        "{}/thank-you.html",
+        web_app.config().web_server.url_path_prefix.trim_end_matches('/')
+    );
 
-    // The next stream start must run startSession.ps1 again, and running streamers are stopped
-    // even when their WebSocket is already gone.
+    // Priority: notify every connected tab immediately before any blocking teardown begins.
     let registry = web_app.stream_sessions();
+    let cancel_guard = registry.begin_host_cancel(host_id).await;
     registry.reset_host(host_id).await;
     start_session::forget_prep(host_id);
-    registry
-        .stop_streamers(host_id, PREVIOUS_STREAMER_STOP_WAIT)
-        .await;
-
-    // Push SessionCancelled to every open stream tab before tearing down the host session.
     web_app.cancel_stream_sessions(host_id).await;
 
-    let mut host = user.host(host_id).await?;
+    let cancel = async move {
+        let _cancel_guard = cancel_guard;
 
-    if let Err(err) = host.cancel_app(&mut user).await {
-        warn!("[CancelSession]: cancel_app failed (continuing with cancelSession.ps1): {err}");
-    }
+        web_app
+            .stream_sessions()
+            .stop_streamers(host_id, PREVIOUS_STREAMER_STOP_WAIT)
+            .await;
 
-    let Some(script_path) = cancel_session::resolve_cancel_session_script(web_app.config()) else {
-        warn!("[CancelSession]: cancelSession.ps1 not configured");
-        return Ok(Json(PostCancelResponse { success: false }));
+        if let Err(err) = host.cancel_app(&mut user).await {
+            warn!("[CancelSession]: cancel_app failed (continuing with cancelSession.ps1): {err}");
+        }
+
+        let Some(script_path) = cancel_session::resolve_cancel_session_script(web_app.config()) else {
+            warn!("[CancelSession]: cancelSession.ps1 not configured");
+            return false;
+        };
+
+        match cancel_session::run_cancel_session(
+            &script_path,
+            web_app.domain_txt_path().map(|path| path.as_path()),
+        )
+        .await
+        {
+            Ok(()) => true,
+            Err(err) => {
+                warn!("[CancelSession]: {err}");
+                false
+            }
+        }
     };
 
-    match cancel_session::run_cancel_session(
-        &script_path,
-        web_app.domain_txt_path().map(|path| path.as_path()),
-    )
-    .await
-    {
-        Ok(()) => Ok(Json(PostCancelResponse { success: true })),
-        Err(err) => {
-            warn!("[CancelSession]: {err}");
-            Ok(Json(PostCancelResponse { success: false }))
-        }
+    if wants_json {
+        return Ok(HttpResponse::Ok().json(PostCancelResponse {
+            success: cancel.await,
+        }));
     }
+
+    actix_rt::spawn(cancel);
+    Ok(HttpResponse::SeeOther()
+        .insert_header((header::LOCATION, location))
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .finish())
 }
 
 fn host_user_profile() -> PathBuf {

@@ -1,0 +1,381 @@
+/* Shared stream controls for both themes. Motion stays off the video surface. */
+body.stream {
+    --stream-control-bg: #141820;
+    --stream-control-layer: #1c222c;
+    --stream-control-line: #353e4b;
+    --stream-control-text: #edf3fa;
+    --stream-control-accent: #7ad3f5;
+    --stream-control-disabled-bg: #171b22;
+    --stream-control-disabled-text: #8995a5;
+    --stream-control-ease: cubic-bezier(.2, .75, .25, 1);
+}
+
+@keyframes stream-control-enter {
+    from { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes stream-control-fade {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+
+@keyframes stream-hud-unfold {
+    from { opacity: 0; transform: scale(.86); }
+    to { opacity: 1; transform: scale(1); }
+}
+
+body.stream .video-overlay-hud-cluster:not(.video-overlay-hud-cluster--phone) {
+    flex-direction: row-reverse;
+    align-items: flex-start;
+}
+
+body.stream .video-overlay-hud-cluster--expand-right:not(.video-overlay-hud-cluster--phone) {
+    flex-direction: row;
+}
+
+body.stream .video-overlay-hud-cluster:not(.video-overlay-hud-cluster--phone) .video-overlay-hud-tray {
+    max-width: calc(100vw - 66px);
+    transform-origin: right 18px;
+}
+
+body.stream .video-overlay-hud-cluster--expand-right .video-overlay-hud-tray {
+    transform-origin: left 18px;
+}
+
+body.stream .video-overlay-hud-tray:not([hidden]) {
+    animation: stream-hud-unfold 145ms var(--stream-control-ease) both;
+}
+
+body.stream .modal-settings-panel {
+    animation: stream-control-enter 150ms var(--stream-control-ease) both;
+}
+
+body.stream .video-overlay-hud-tray {
+    background: var(--stream-control-bg);
+    border-color: var(--stream-control-line);
+    border-radius: 12px;
+    box-shadow: 0 6px 20px #0005;
+}
+
+body.stream .video-overlay-hud-tray__toolbar {
+    gap: 5px;
+}
+
+body.stream .video-overlay-hud-tray__toolbar :is(.video-overlay-hud-tray__tool-btn, .video-fullscreen-toggle-btn) {
+    box-sizing: border-box;
+    height: 36px;
+    min-height: 36px;
+}
+
+body.stream .video-overlay-hud-tray .video-fullscreen-toggle-btn {
+    width: 36px !important;
+    min-width: 36px !important;
+    max-width: 36px !important;
+    height: 36px !important;
+    min-height: 36px !important;
+    max-height: 36px !important;
+}
+
+body.stream .video-overlay-hud-tray__bitrate :is(.ml-rt-bitrate__chevron, .ml-rt-bitrate__close) {
+    width: 32px;
+    height: 32px;
+}
+
+body.stream .video-overlay-hud-tray__bitrate :is(.ml-rt-bitrate__strip, .video-overlay-bitrate-apply) {
+    height: auto;
+    min-height: 36px;
+}
+
+body.stream .video-overlay-hud-tray__tool-btn--settings::before {
+    mask-image: url("../resources/game-controller.svg");
+}
+
+/* Stats needs the wider layout. The bitrate controls fit in a smaller tray. */
+body.stream .video-overlay-hud-tray--bitrate-open:not(:has(.video-stats:not([hidden]))) {
+    width: min(320px, calc(100vw - 24px));
+}
+
+body.stream .video-overlay-hud-tray--bitrate-open:has(.ml-rt-bitrate--expanded):not(:has(.video-stats:not([hidden]))) {
+    width: min(350px, calc(100vw - 24px));
+}
+
+body.stream .video-overlay-hud-tray__bitrate .ml-rt-bitrate__strip {
+    flex: 1 0 100%;
+}
+
+body.stream .video-overlay-hud-tray__bitrate .video-overlay-bitrate-apply {
+    margin-inline-start: auto;
+}
+
+body.stream .video-overlay-hud-tray__bitrate .ml-rt-bitrate__track-wrap {
+    flex: 1 1 56px;
+    min-width: 36px;
+    max-width: 88px;
+}
+
+body.stream .video-overlay-hud-tray__bitrate .ml-rt-bitrate__detail-top {
+    flex-wrap: wrap;
+}
+
+body.stream .video-overlay-hud-tray :is(.video-overlay-hud-tray__tool-btn, .video-fullscreen-toggle-btn),
+body.stream .modal-settings-panel-header-actions button {
+    background: var(--stream-control-layer);
+    border: 1px solid transparent;
+    border-radius: 7px;
+    color: var(--stream-control-text);
+    box-shadow: none;
+    transition: transform 100ms var(--stream-control-ease), background-color 100ms, border-color 100ms;
+}
+
+body.stream .video-overlay-hud-tray :is(.video-overlay-hud-tray__tool-btn, .video-fullscreen-toggle-btn):hover,
+body.stream .modal-settings-panel-header-actions button:hover {
+    background: #273341;
+    border-color: var(--stream-control-line);
+}
+
+body.stream .video-overlay-hud-tray :is(.video-overlay-hud-tray__tool-btn, .video-fullscreen-toggle-btn):active,
+body.stream .modal-settings-panel-header-actions button:active {
+    transform: scale(.96);
+}
+
+body.stream :is(.video-overlay-hud-tray, .modal-settings-panel) :is(button, select, input):focus-visible,
+body.stream .video-overlay-hud-launcher:focus-visible {
+    outline: 2px solid var(--stream-control-accent);
+    outline-offset: 2px;
+}
+
+body.stream .video-overlay-hud-tray__tool-btn:is([aria-expanded="true"], [aria-pressed="true"]) {
+    color: var(--stream-control-accent);
+    border-color: #406679;
+}
+
+body.stream .video-overlay-hud-tray .video-overlay-hud-tray__tool-btn:disabled,
+body.stream .video-overlay-hud-tray .video-overlay-bitrate-apply:disabled {
+    background: var(--stream-control-disabled-bg);
+    color: var(--stream-control-disabled-text);
+    border-color: var(--stream-control-line);
+    cursor: not-allowed;
+    opacity: 1;
+    transform: none;
+}
+
+body.stream .video-overlay-hud-tray .video-overlay-hud-tray__tool-btn:disabled .video-overlay-hud-tray__mic-icon {
+    color: inherit;
+}
+
+body.stream .video-overlay-hud-tray__toolbar .video-overlay-hud-tray__mic {
+    display: inline-flex;
+    gap: 1px;
+}
+
+body.stream .video-overlay-hud-tray__tool-btn--mic {
+    border-radius: 7px 0 0 7px;
+}
+
+body.stream .video-overlay-hud-tray__tool-btn--mic-options {
+    width: 23px;
+    padding: 0;
+    border-radius: 0 7px 7px 0;
+    display: grid;
+    place-items: center;
+}
+
+.video-overlay-hud-tray__tool-btn--mic-options::before {
+    content: "";
+    width: 5px;
+    height: 5px;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: translateY(-1px) rotate(45deg);
+    transition: transform 120ms var(--stream-control-ease);
+}
+
+.video-overlay-hud-tray__tool-btn--mic-options[aria-expanded="true"]::before {
+    transform: translateY(1px) rotate(225deg);
+}
+
+body.stream .video-overlay-hud-tray__mic-panel:not([hidden]) {
+    animation: stream-control-fade 130ms ease-out both;
+}
+
+body.stream .video-overlay-hud-tray__mic-panel {
+    background: var(--stream-control-bg);
+    border-color: var(--stream-control-line);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
+
+.video-overlay-hud-tray__mic-panel-title {
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--stream-control-line);
+    color: var(--stream-control-text);
+    font-size: 13px;
+    font-weight: 650;
+}
+
+body.stream #modal-overlay:has(.modal-settings-panel) {
+    align-items: center;
+    background: #06080bb8;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
+
+body.stream #modal-parent:has(> .modal-settings-panel) {
+    box-sizing: border-box;
+    width: min(480px, calc(100vw - 24px));
+    height: auto;
+    max-width: none;
+    min-height: 0;
+    max-height: calc(100dvh - 24px);
+    padding: 0;
+    border: 0;
+    background: transparent;
+}
+
+body.stream .modal-settings-panel {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: auto;
+    max-width: none;
+    min-height: 0;
+    overflow: hidden;
+    box-sizing: border-box;
+    border: 1px solid var(--stream-control-line);
+    border-radius: 14px;
+    background: var(--stream-control-bg);
+    color: var(--stream-control-text);
+}
+
+body.stream .modal-settings-panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--stream-control-line);
+    background: var(--stream-control-bg);
+}
+
+body.stream .modal-settings-panel-header h2 {
+    margin: 0;
+    color: var(--stream-control-text);
+    font-size: clamp(14px, 3.5vw, 18px);
+}
+
+body.stream .modal-settings-panel-header-actions {
+    display: flex;
+    gap: 6px;
+}
+
+body.stream .modal-settings-panel-header-actions button {
+    margin: 0;
+    min-height: 36px;
+    padding: 7px 11px;
+    font-size: 13px;
+}
+
+body.stream .modal-settings-panel-header-actions .modal-settings-apply {
+    background: var(--stream-control-accent);
+    color: #10212c;
+    font-weight: 700;
+}
+
+body.stream .modal-settings-panel-header-actions .modal-settings-apply:hover {
+    background: #a2e4fc;
+}
+
+body.stream .stream-controls-modal {
+    max-height: calc(100dvh - 24px);
+}
+
+.stream-controls-form {
+    min-height: 0;
+    overflow: auto;
+    padding: 12px 16px 16px;
+}
+
+.stream-controls-form fieldset {
+    min-width: 0;
+    margin: 0 0 12px;
+    padding: 0;
+    border: 0;
+}
+
+.stream-controls-form legend {
+    padding: 0 0 4px;
+    color: var(--stream-control-accent);
+    font-size: 13px;
+    font-weight: 650;
+}
+
+.stream-controls-form label {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    min-height: 42px;
+    border-bottom: 1px solid var(--stream-control-line);
+    font-size: 13px;
+}
+
+.stream-controls-form label :is(select, input[type="number"]) {
+    width: auto;
+    max-width: 52%;
+    margin: 0;
+    padding: 4px 8px;
+    border: 1px solid var(--stream-control-line);
+    border-radius: 6px;
+    background: var(--stream-control-layer);
+    color: var(--stream-control-text);
+}
+
+.stream-controls-form select {
+    color-scheme: dark;
+}
+
+.stream-controls-form select option {
+    background-color: var(--stream-control-layer);
+    color: var(--stream-control-text);
+}
+
+.stream-controls-form label input[type="checkbox"] {
+    flex: none;
+    margin: 0;
+    accent-color: var(--stream-control-accent);
+}
+
+@media (max-width: 430px) {
+    body.stream .video-overlay-hud-cluster:not(.video-overlay-hud-cluster--phone) .video-overlay-hud-tray__toolbar {
+        display: grid;
+        grid-template-areas: "drag quality mic controls" "drag stats stats fullscreen";
+        grid-template-columns: auto max-content max-content max-content;
+        justify-content: start;
+    }
+
+    .video-overlay-hud-tray__drag-handle { grid-area: drag; }
+    .video-overlay-hud-tray__tool-btn--quality { grid-area: quality; }
+    .video-overlay-hud-tray__tool-btn--stats { grid-area: stats; }
+    .video-overlay-hud-tray__toolbar .video-overlay-hud-tray__mic { grid-area: mic; }
+    .video-overlay-hud-tray__tool-btn--settings { grid-area: controls; }
+    .video-overlay-hud-tray__toolbar .video-fullscreen-toggle-btn { grid-area: fullscreen; }
+}
+
+@media (max-width: 360px) {
+    body.stream .video-overlay-hud-tray__bitrate .ml-rt-bitrate__tier-label {
+        display: none;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    body.stream .video-overlay-hud-tray *,
+    body.stream .video-overlay-hud-tray,
+    body.stream .video-overlay-hud-launcher,
+    body.stream .modal-settings-panel,
+    body.stream .modal-settings-panel *,
+    .video-overlay-hud-tray__tool-btn--mic-options::before {
+        animation: none !important;
+        transition: none !important;
+    }
+}

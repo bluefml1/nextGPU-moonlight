@@ -8,20 +8,35 @@ export type ScreenKeyboardOptions = {
     onVisibilityChange?: (visible: boolean) => void
 }
 
+const SYMBOL_CODES: Record<string, string> = {
+    "-": "Minus", "/": "Slash", ";": "Semicolon", "'": "Quote",
+    ".": "Period", ",": "Comma", "=": "Equal",
+}
+
+const SHIFTED_KEYS: Record<string, string> = {
+    ":": "Semicolon", "(": "Digit9", ")": "Digit0", "$": "Digit4",
+    "&": "Digit7", "@": "Digit2", '"': "Quote", "?": "Slash", "!": "Digit1",
+    "#": "Digit3", "+": "Equal", "%": "Digit5", "*": "Digit8",
+}
+
+function characterCode(key: string): string {
+    if (/^[a-z]$/i.test(key)) return `Key${key.toUpperCase()}`
+    if (/^[0-9]$/.test(key)) return `Digit${key}`
+    return SYMBOL_CODES[key] ?? SHIFTED_KEYS[key] ?? key
+}
+
 export class ScreenKeyboard {
 
     private eventTarget = new EventTarget()
     private root = document.createElement("div")
     private shell = document.createElement("div")
     private header = document.createElement("div")
-    private capsIndicator = document.createElement("span")
-    private modeIndicator = document.createElement("span")
-    private modifierIndicator = document.createElement("span")
+    private dragHandle = document.createElement("div")
+    private modifierIndicator = document.createElement("button")
     private rowHost = document.createElement("div")
     private capsLock = false
     private mode: KeyboardMode = "letters"
     private capsKey: HTMLButtonElement | null = null
-    private modeKey: HTMLButtonElement | null = null
     private modifierKeys: { ctrl: HTMLButtonElement | null; alt: HTMLButtonElement | null; shift: HTMLButtonElement | null; win: HTMLButtonElement | null } = {
         ctrl: null,
         alt: null,
@@ -29,6 +44,7 @@ export class ScreenKeyboard {
         win: null,
     }
     private activeModifiers: Set<string> = new Set()
+    private pressedModifiers: Set<string> = new Set()
     private backspaceRepeatDelayTimer: ReturnType<typeof setTimeout> | null = null
     private backspaceRepeatInterval: ReturnType<typeof setInterval> | null = null
     private visible: boolean = false
@@ -41,8 +57,6 @@ export class ScreenKeyboard {
     private readonly minViewportMarginPx = 8
     private readonly onVisibilityChange?: (visible: boolean) => void
     private modifierPicker: HTMLDivElement | null = null
-    private currentPickerKey: string = ""
-    private currentPickerCode: string = ""
     private activeModifierType: string = ""
     private popupContent: HTMLDivElement | null = null
     private popupTabContent: Record<string, HTMLElement | null> = {}
@@ -51,25 +65,6 @@ export class ScreenKeyboard {
         if (this.shell.contains(e.target as Node)) return
         if (this.modifierPicker?.contains(e.target as Node)) return
         this.hide()
-    }
-
-    private readonly modifierCombos: Record<string, { key: string; code: string }[]> = {
-        ctrl: [
-            { key: "c", code: "KeyC" },
-            { key: "v", code: "KeyV" },
-            { key: "z", code: "KeyZ" },
-            { key: "x", code: "KeyX" },
-            { key: "s", code: "KeyS" },
-            { key: "a", code: "KeyA" },
-        ],
-        alt: [
-            { key: "Tab", code: "Tab" },
-        ],
-        shift: [],
-        win: [
-            { key: "D", code: "KeyD" },
-            { key: "E", code: "KeyE" },
-        ],
     }
 
     constructor(opts?: ScreenKeyboardOptions) {
@@ -106,22 +101,20 @@ export class ScreenKeyboard {
             event.preventDefault()
             this.hide()
         })
-        this.header.style.cursor = "grab"
-        this.header.style.touchAction = "none"
-        this.capsIndicator.classList.add("ml-screen-keyboard-caps")
-        this.modeIndicator.classList.add("ml-screen-keyboard-mode")
+        this.dragHandle.classList.add("ml-screen-keyboard-drag")
+        this.dragHandle.title = "Drag keyboard"
         this.modifierIndicator.classList.add("ml-screen-keyboard-modifier")
-        this.modifierIndicator.style.cursor = "pointer"
+        this.modifierIndicator.type = "button"
         this.modifierIndicator.title = "Tap to release modifiers"
         this.modifierIndicator.addEventListener("click", () => {
             this.clearActiveModifiers()
             this.buildKeys()
         })
         this.header.appendChild(modeSwitcherContainer)
-        this.header.appendChild(closeHeader)
-        this.header.appendChild(this.capsIndicator)
-        this.header.appendChild(this.modeIndicator)
+        this.header.appendChild(this.dragHandle)
+        this.modifierIndicator.hidden = true
         this.header.appendChild(this.modifierIndicator)
+        this.header.appendChild(closeHeader)
         this.shell.appendChild(this.header)
         this.installDragHandlers()
         window.addEventListener("resize", () => {
@@ -173,9 +166,7 @@ export class ScreenKeyboard {
     hide() {
         this.visible = false
         this.root.style.display = "none"
-        this.stopBackspaceRepeat()
-        this.clearActiveModifiers()
-        this.hideModifierPicker()
+        this.forceStopInteractions()
         document.removeEventListener("pointerdown", this.onOutsidePointer, true)
         this.onVisibilityChange?.(false)
     }
@@ -214,20 +205,27 @@ export class ScreenKeyboard {
     }
 
     private emitKeyTap(code: string, key?: string) {
-        const down = new KeyboardEvent("keydown", { code, key: key ?? code })
-        const up = new KeyboardEvent("keyup", { code, key: key ?? code })
-        this.eventTarget.dispatchEvent(down)
-        this.eventTarget.dispatchEvent(up)
+        this.emitKeyDown(code, key)
+        this.emitKeyUp(code, key)
     }
 
     private emitKeyDown(code: string, key?: string) {
-        const down = new KeyboardEvent("keydown", { code, key: key ?? code })
-        this.eventTarget.dispatchEvent(down)
+        this.emitKeyEvent("keydown", code, key)
     }
 
     private emitKeyUp(code: string, key?: string) {
-        const up = new KeyboardEvent("keyup", { code, key: key ?? code })
-        this.eventTarget.dispatchEvent(up)
+        this.emitKeyEvent("keyup", code, key)
+    }
+
+    private emitKeyEvent(type: "keydown" | "keyup", code: string, key = code) {
+        this.eventTarget.dispatchEvent(new KeyboardEvent(type, {
+            code,
+            key,
+            ctrlKey: this.pressedModifiers.has("ctrl"),
+            altKey: this.pressedModifiers.has("alt"),
+            shiftKey: this.pressedModifiers.has("shift"),
+            metaKey: this.pressedModifiers.has("win"),
+        }))
     }
 
     private toggleModifier(modifier: string) {
@@ -251,6 +249,7 @@ export class ScreenKeyboard {
             shift: "ShiftLeft",
             win: "MetaLeft",
         }
+        this.pressedModifiers.add(modifier)
         this.emitKeyDown(codeMap[modifier], modifier)
     }
 
@@ -261,25 +260,23 @@ export class ScreenKeyboard {
             shift: "ShiftLeft",
             win: "MetaLeft",
         }
+        this.pressedModifiers.delete(modifier)
         this.emitKeyUp(codeMap[modifier], modifier)
     }
 
     private emitModifierCombo(modifier: string, combo: { key: string; code: string }) {
-        this.emitModifierPress(modifier)
-        this.emitKeyDown(combo.code, combo.key)
-        this.emitKeyUp(combo.code, combo.key)
-        this.emitModifierRelease(modifier)
+        const temporary = !this.activeModifiers.has(modifier)
+        if (temporary) this.emitModifierPress(modifier)
+        this.emitCharacterKey(combo.key, combo.code)
+        if (temporary) this.emitModifierRelease(modifier)
     }
 
-    private emitModifierKeyPress(key: string, code: string) {
-        for (const modifier of this.activeModifiers) {
-            this.emitModifierPress(modifier)
-        }
-        this.emitKeyDown(code, key)
-        this.emitKeyUp(code, key)
-        for (const modifier of this.activeModifiers) {
-            this.emitModifierRelease(modifier)
-        }
+    private emitCharacterKey(key: string, code: string) {
+        const needsShift = SHIFTED_KEYS[key] !== undefined || (this.capsLock && /^[A-Z]$/.test(key))
+        const temporaryShift = needsShift && !this.pressedModifiers.has("shift")
+        if (temporaryShift) this.emitModifierPress("shift")
+        this.emitKeyTap(code, key)
+        if (temporaryShift) this.emitModifierRelease("shift")
     }
 
     private clearActiveModifiers() {
@@ -292,11 +289,14 @@ export class ScreenKeyboard {
 
     private updateModifierUi() {
         const activeList = Array.from(this.activeModifiers).map(m => m.toUpperCase())
+        this.modifierIndicator.hidden = activeList.length === 0
         if (activeList.length > 0) {
-            this.modifierIndicator.textContent = `[${activeList.join("+")}]`
+            this.modifierIndicator.textContent = activeList.join("+")
+            this.modifierIndicator.setAttribute("aria-label", `Release modifiers: ${activeList.join("+")}`)
             this.modifierIndicator.classList.add("is-active")
         } else {
             this.modifierIndicator.textContent = ""
+            this.modifierIndicator.removeAttribute("aria-label")
             this.modifierIndicator.classList.remove("is-active")
         }
         if (this.modifierKeys.ctrl) {
@@ -317,25 +317,10 @@ export class ScreenKeyboard {
         const buttons = this.header.querySelectorAll(".ml-screen-keyboard-mode-btn")
         const modes: KeyboardMode[] = ["letters", "numbers", "fkeys"]
         buttons.forEach((btn, index) => {
-            btn.classList.toggle("is-active", modes[index] === this.mode)
+            const active = modes[index] === this.mode
+            btn.classList.toggle("is-active", active)
+            btn.setAttribute("aria-pressed", String(active))
         })
-    }
-
-    private getModeLabel(): string {
-        switch (this.mode) {
-            case "letters": return "ABC"
-            case "numbers": return "123"
-            case "fkeys": return "F-Keys"
-        }
-    }
-
-    private cycleMode() {
-        switch (this.mode) {
-            case "letters": this.mode = "numbers"; break
-            case "numbers": this.mode = "fkeys"; break
-            case "fkeys": this.mode = "letters"; break
-        }
-        this.buildKeys()
     }
 
     private createRow(layoutClass: string): HTMLDivElement {
@@ -350,6 +335,7 @@ export class ScreenKeyboard {
         emphasized?: boolean
         small?: boolean
         action?: boolean
+        pointerActivation?: boolean
     }): HTMLButtonElement {
         const span = options?.span ?? 1
         const emphasized = options?.emphasized ?? false
@@ -376,15 +362,17 @@ export class ScreenKeyboard {
         key.addEventListener("pointerleave", () => setPressed(false))
         key.addEventListener("click", (event) => {
             event.preventDefault()
-            onPress()
+            if (options?.pointerActivation !== false || event.detail === 0) onPress()
         })
         return key
     }
 
     private createRepeatBackspaceKey(span = 1): HTMLButtonElement {
-        const key = this.createKey("⌫", () => this.emitKeyTap("Backspace", "Backspace"), { span, emphasized: true, small: true, action: true })
+        const key = this.createKey("⌫", () => this.emitKeyTap("Backspace", "Backspace"), { span, emphasized: true, small: true, action: true, pointerActivation: false })
+        key.setAttribute("aria-label", "Backspace")
         const tapBackspace = () => this.emitKeyTap("Backspace", "Backspace")
         key.addEventListener("pointerdown", (event) => {
+            if (!event.isPrimary || event.button !== 0) return
             event.preventDefault()
             tapBackspace()
             this.stopBackspaceRepeat()
@@ -410,34 +398,32 @@ export class ScreenKeyboard {
     }
 
     private updateCapsUi() {
-        this.capsIndicator.textContent = this.capsLock ? "Caps: ON" : "Caps: Off"
-        this.modeIndicator.textContent = `[${this.getModeLabel()}]`
+        this.rowHost.querySelectorAll<HTMLButtonElement>("[data-letter]").forEach(key => {
+            const letter = key.dataset.letter ?? ""
+            key.textContent = this.capsLock ? letter.toUpperCase() : letter
+        })
         if (this.capsKey) {
             this.capsKey.classList.toggle("is-toggled", this.capsLock)
-            this.capsKey.textContent = this.capsLock ? "Caps On" : "Caps"
+            this.capsKey.setAttribute("aria-pressed", String(this.capsLock))
         }
         this.updateModeButtonUi()
-        // Update ABC popup if open
-        if (this.popupTabContent && this.popupTabContent["ABC"]) {
-            this.popupTabContent["ABC"] = this.buildPopupAbcContent()
-            if (this.popupContent?.querySelector(".ml-popup-keyboard")) {
-                this.showPopupTab("ABC")
-            }
-        }
     }
 
     private buildKeys() {
         this.rowHost.innerHTML = ""
+        this.capsKey = null
         const appendChars = (row: HTMLDivElement, chars: string, small = false) => {
             for (const c of chars) {
-                row.appendChild(this.createKey(c, () => {
+                const key = this.createKey(c, () => {
                     const out = this.capsLock ? c.toUpperCase() : c
                     if (this.activeModifiers.size > 0) {
-                        this.emitModifierKeyPress(out, out.toUpperCase())
+                        this.emitCharacterKey(out, characterCode(c))
                     } else {
                         this.emitText(out)
                     }
-                }, { small, action: false }))
+                }, { small })
+                if (/^[a-z]$/.test(c)) key.dataset.letter = c
+                row.appendChild(key)
             }
         }
 
@@ -470,9 +456,11 @@ export class ScreenKeyboard {
             appendChars(row2, "-/:;()$&@\"", true)
 
             const row3 = this.createRow("ml-screen-keyboard-row--symbol")
-            appendChars(row3, ".,?!'#+=%*", true)
-            row3.appendChild(this.createRepeatBackspaceKey(2))
-            this.capsKey = null
+            appendChars(row3, ".,?!'#", true)
+
+            const row4 = this.createRow("ml-screen-keyboard-row--symbol")
+            appendChars(row4, "+=%*", true)
+            row4.appendChild(this.createRepeatBackspaceKey(2))
         }
 
         this.appendBottomRow()
@@ -480,7 +468,7 @@ export class ScreenKeyboard {
 
     private appendBottomRow() {
         const row4 = this.createRow("ml-screen-keyboard-row--bottom")
-        row4.appendChild(this.createKey("Space", () => this.emitText(" "), { span: 6 }))
+        row4.appendChild(this.createKey("Space", () => this.activeModifiers.size ? this.emitKeyTap("Space", " ") : this.emitText(" "), { span: 6 }))
         row4.appendChild(this.createKey("Enter", () => this.emitKeyTap("Enter", "Enter"), { span: 2, emphasized: true, action: true }))
         row4.appendChild(this.createKey("Esc", () => this.emitKeyTap("Escape", "Escape"), { span: 2, emphasized: true, action: true }))
         this.updateCapsUi()
@@ -511,37 +499,37 @@ export class ScreenKeyboard {
         this.modifierKeys.win = this.createKey("Win", () => {
             if (this.modifierKeys.win) this.showModifierPickerPopup(this.modifierKeys.win, "win")
         }, { span: 2, emphasized: true, action: true })
+        for (const key of [this.modifierKeys.ctrl, this.modifierKeys.alt, this.modifierKeys.shift, this.modifierKeys.win]) {
+            key.dataset.modifierKey = ""
+        }
         row3.appendChild(this.modifierKeys.ctrl)
         row3.appendChild(this.modifierKeys.alt)
         row3.appendChild(this.modifierKeys.shift)
         row3.appendChild(this.modifierKeys.win)
 
         const row4 = this.createRow("ml-screen-keyboard-row--nav")
-        ;["Home", "End", "PgUp", "PgDn", "Ins", "Del"].forEach(k => {
-            row4.appendChild(this.createKey(k, () => this.emitKeyTap(k, k), { small: true, action: true }))
+        ;[["Home", "Home"], ["End", "End"], ["PgUp", "PageUp"], ["PgDn", "PageDown"], ["Ins", "Insert"], ["Del", "Delete"]].forEach(([label, code]) => {
+            row4.appendChild(this.createKey(label, () => this.emitKeyTap(code), { small: true, action: true }))
         })
 
         this.updateModifierUi()
     }
 
     private installDragHandlers() {
-        this.header.addEventListener("pointerdown", (event: PointerEvent) => {
-            // Don't drag if clicking on the modifier indicator (it's tappable)
-            if (event.target === this.modifierIndicator) {
-                return
-            }
+        this.dragHandle.addEventListener("pointerdown", (event: PointerEvent) => {
+            if (!event.isPrimary || event.button !== 0) return
             const rect = this.shell.getBoundingClientRect()
             this.dragPointerId = event.pointerId
             this.dragged = false
             this.dragOffsetX = event.clientX - rect.left
             this.dragOffsetY = event.clientY - rect.top
             try {
-                this.header.setPointerCapture(event.pointerId)
+                this.dragHandle.setPointerCapture(event.pointerId)
             } catch {
                 // iPad/tablet browsers can throw InvalidStateError intermittently.
             }
         })
-        this.header.addEventListener("pointermove", (event: PointerEvent) => {
+        this.dragHandle.addEventListener("pointermove", (event: PointerEvent) => {
             if (this.dragPointerId == null || event.pointerId !== this.dragPointerId) return
             const [vw, vh] = this.getViewportSize()
             const w = this.shell.offsetWidth || 320
@@ -555,7 +543,7 @@ export class ScreenKeyboard {
         const endDrag = (event: PointerEvent) => {
             if (this.dragPointerId == null || event.pointerId !== this.dragPointerId) return
             try {
-                if (this.header.hasPointerCapture(event.pointerId)) this.header.releasePointerCapture(event.pointerId)
+                if (this.dragHandle.hasPointerCapture(event.pointerId)) this.dragHandle.releasePointerCapture(event.pointerId)
             } catch {
                 // Ignore pointer capture state races on mobile browsers.
             }
@@ -565,15 +553,21 @@ export class ScreenKeyboard {
                 event.stopPropagation()
             }
             this.dragged = false
-            this.header.style.cursor = "grab"
         }
-        this.header.addEventListener("pointerup", endDrag)
-        this.header.addEventListener("pointercancel", endDrag)
+        this.dragHandle.addEventListener("pointerup", endDrag)
+        this.dragHandle.addEventListener("pointercancel", endDrag)
+        this.dragHandle.addEventListener("lostpointercapture", endDrag)
     }
 
     private forceStopInteractions() {
         this.stopBackspaceRepeat()
+        const pointerId = this.dragPointerId
         this.dragPointerId = null
+        if (pointerId != null && this.dragHandle.hasPointerCapture(pointerId)) {
+            this.dragHandle.releasePointerCapture(pointerId)
+        }
+        this.clearActiveModifiers()
+        this.hideModifierPicker()
     }
 
     private getViewportSize(): [number, number] {
@@ -629,6 +623,16 @@ export class ScreenKeyboard {
         label.textContent = modifierType.toUpperCase()
         header.appendChild(label)
 
+        const hold = document.createElement("button")
+        hold.type = "button"
+        hold.className = "ml-modifier-popup-tab"
+        hold.textContent = this.activeModifiers.has(modifierType) ? "Release" : "Hold"
+        hold.addEventListener("click", () => {
+            this.toggleModifier(modifierType)
+            this.hideModifierPicker()
+        })
+        header.appendChild(hold)
+
         const tabs = document.createElement("div")
         tabs.classList.add("ml-modifier-popup-tabs")
         const tabNames = ["123", "ABC", "F1-F12"]
@@ -636,7 +640,7 @@ export class ScreenKeyboard {
             const tabBtn = document.createElement("button")
             tabBtn.type = "button"
             tabBtn.classList.add("ml-modifier-popup-tab")
-            if (tab === "123") tabBtn.classList.add("is-active")
+            if (tab === "ABC") tabBtn.classList.add("is-active")
             tabBtn.textContent = tab
             tabBtn.addEventListener("click", () => {
                 header.querySelectorAll(".ml-modifier-popup-tab").forEach(t => t.classList.remove("is-active"))
@@ -651,7 +655,7 @@ export class ScreenKeyboard {
         closeBtn.type = "button"
         closeBtn.classList.add("ml-modifier-popup-close")
         closeBtn.textContent = "×"
-        closeBtn.title = "Close"
+        closeBtn.setAttribute("aria-label", "Close modifier picker")
         closeBtn.addEventListener("click", () => this.hideModifierPicker())
         header.appendChild(closeBtn)
         this.modifierPicker.appendChild(header)
@@ -667,9 +671,10 @@ export class ScreenKeyboard {
             "ABC": this.buildPopupAbcContent(),
             "F1-F12": this.buildPopupFkeysContent(),
         }
-        this.showPopupTab("123")
+        this.showPopupTab("ABC")
 
         document.body.appendChild(this.modifierPicker)
+        document.addEventListener("click", this.closePickerOutside)
 
         // Position near the anchor element
         const rect = anchorEl.getBoundingClientRect()
@@ -683,9 +688,9 @@ export class ScreenKeyboard {
         if (left + pickerWidth > window.innerWidth) {
             left = window.innerWidth - pickerWidth - 8
         }
-        if (top < 0) {
-            top = rect.bottom + 8
-        }
+        if (top < 0) top = rect.bottom + 8
+        left = Math.max(8, left)
+        top = Math.max(8, Math.min(top, window.innerHeight - pickerHeight - 8))
 
         this.modifierPicker.style.left = `${left}px`
         this.modifierPicker.style.top = `${top}px`
@@ -792,14 +797,15 @@ export class ScreenKeyboard {
         btn.textContent = label
         btn.addEventListener("click", (e) => {
             e.stopPropagation()
-            this.emitModifierCombo(this.activeModifierType, { key: code, code })
+            this.emitModifierCombo(this.activeModifierType, { key: label, code: characterCode(code) })
             this.hideModifierPicker()
         })
         return btn
     }
 
     private readonly closePickerOutside = (e: MouseEvent) => {
-        if (this.modifierPicker && !this.modifierPicker.contains(e.target as Node)) {
+        if (this.modifierPicker && !this.modifierPicker.contains(e.target as Node)
+            && !(e.target instanceof Element && e.target.closest("[data-modifier-key]"))) {
             this.hideModifierPicker()
         }
     }

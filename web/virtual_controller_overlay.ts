@@ -435,7 +435,7 @@ export class VirtualControllerOverlay {
     private rafId: number | null = null
 
     private pointerDownOnControl = new Map<string, { x: number, y: number, dragged: boolean }>()
-    private activePress = new Set<string>()
+    private activePress = new Map<string, number>()
     private stickL = { x: 0, y: 0 }
     private stickR = { x: 0, y: 0 }
     /** Per-control knob position for {@link VirtualControlRole} `stickWasd` (each stick is independent). */
@@ -742,7 +742,7 @@ export class VirtualControllerOverlay {
         }
         this.releaseSettingsFabDocumentDrag()
         this.releaseAllStickKeyDirections()
-        const pressedIds = [...this.activePress]
+        const pressedIds = [...this.activePress.keys()]
         for (const id of pressedIds) {
             const def = this.layout.controls.find((c) => c.id === id)
             if (def) {
@@ -757,6 +757,7 @@ export class VirtualControllerOverlay {
         this.stickL = { x: 0, y: 0 }
         this.stickR = { x: 0, y: 0 }
         this.stickKeyVisual.clear()
+        this.flushGamepad()
         for (const el of this.hudLayer.querySelectorAll(".ml-virtual-controller-face")) {
             el.classList.remove(FACE_PRESSED_CLASS)
         }
@@ -848,7 +849,7 @@ export class VirtualControllerOverlay {
     private buildGamepadState(): GamepadState {
         const s = emptyGamepadState()
         for (const def of this.layout.controls) {
-            if (!def.enabled) continue
+            if (!def.enabled || def.keyboardKey != null) continue
             const flag =
                 def.role === "custom" ? (def.gamepadFlag ?? StreamControllerButton.BUTTON_A) : roleToGamepadFlag(def.role)
             if (def.role === "l1" && this.activePress.has(def.id)) {
@@ -874,14 +875,7 @@ export class VirtualControllerOverlay {
     private toggleSettings(): void {
         this.settingsMode = !this.settingsMode
         if (this.settingsMode) {
-            this.releaseAllStickKeyDirections()
-            this.stickL = { x: 0, y: 0 }
-            this.stickR = { x: 0, y: 0 }
-            this.stickKeyVisual.clear()
-            this.stickDrags.clear()
-            this.pointerDownOnControl.clear()
-            this.moveDrag = null
-            this.activePress.clear()
+            this.releaseAllTouchInteraction("virtualController:settings")
         } else {
             this.addMenuOpen = false
             this.stopListening()
@@ -1203,7 +1197,7 @@ export class VirtualControllerOverlay {
         })
 
         face.addEventListener("pointerdown", (e) => {
-            if (!def.enabled) return
+            if (!def.enabled || (!this.settingsMode && this.activePress.has(def.id))) return
             if (!this.settingsMode) {
                 e.preventDefault()
                 e.stopPropagation()
@@ -1238,7 +1232,7 @@ export class VirtualControllerOverlay {
                 })
                 face.setPointerCapture(e.pointerId)
             } else {
-                this.sendDigitalDown(def)
+                this.sendDigitalDown(def, e.pointerId)
                 face.setPointerCapture(e.pointerId)
             }
         })
@@ -1365,10 +1359,18 @@ export class VirtualControllerOverlay {
             }
         }
 
-        face.addEventListener("lostpointercapture", (e: PointerEvent) => {
+        const endPress = (e: PointerEvent) => {
+            if (isAnyStick) {
+                if (this.stickDrags.get(e.pointerId)?.id !== def.id) return
+                endStick(e)
+            } else {
+                if (this.activePress.get(def.id) !== e.pointerId) return
+                this.sendDigitalUp(def)
+            }
             face.classList.remove(FACE_PRESSED_CLASS)
-            endStick(e)
-        })
+        }
+
+        face.addEventListener("lostpointercapture", endPress)
 
         face.addEventListener("pointerup", (e) => {
             if (this.settingsMode) {
@@ -1381,19 +1383,12 @@ export class VirtualControllerOverlay {
                 endStick(e)
                 return
             }
-            face.classList.remove(FACE_PRESSED_CLASS)
-            if (!isAnyStick) {
-                this.sendDigitalUp(def)
-            } else {
-                endStick(e)
-            }
+            endPress(e)
         })
         face.addEventListener("pointercancel", (e) => {
             this.pointerDownOnControl.delete(def.id)
             this.moveDrag = null
-            if (!this.settingsMode && !isAnyStick) this.sendDigitalUp(def)
-            endStick(e)
-            if (!this.settingsMode) face.classList.remove(FACE_PRESSED_CLASS)
+            endPress(e)
         })
     }
 
@@ -1442,19 +1437,22 @@ export class VirtualControllerOverlay {
         document.addEventListener("pointercancel", onEnd)
     }
 
-    private sendDigitalDown(def: VirtualControlDef): void {
+    private sendDigitalDown(def: VirtualControlDef, pointerId: number): void {
+        this.activePress.set(def.id, pointerId)
         if (def.keyboardKey != null && def.keyboardKey !== undefined) {
             this.deps.getStreamInput()?.sendKey(true, def.keyboardKey, 0)
             return
         }
-        this.activePress.add(def.id)
+        // A tap can start and finish before the next animation frame.
+        this.flushGamepad()
     }
 
     private sendDigitalUp(def: VirtualControlDef): void {
+        if (!this.activePress.delete(def.id)) return
         if (def.keyboardKey != null && def.keyboardKey !== undefined) {
             this.deps.getStreamInput()?.sendKey(false, def.keyboardKey, 0)
             return
         }
-        this.activePress.delete(def.id)
+        this.flushGamepad()
     }
 }

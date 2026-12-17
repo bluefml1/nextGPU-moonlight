@@ -248,14 +248,7 @@ There are a few important things to be aware of when using WebSockets for stream
 
 - If the application is **not** running in a secure context, it will fall back to an older video playback API, which may introduce noticeable latency.
 
-- If this is unacceptable and you know what you're doing, you can use a software-based decoder:
-  - Build a custom version of [openh264](https://github.com/MrCreativ3001/openh264-js) for the browser.
-  - This custom build allows video frames to be decoded directly in the browser without relying on the `VideoDecoder` API.
-  - After building, copy the generated `decoder.js` file to:
-    ```
-    static/libopenh264/decoder.js
-    ```
-  - The decoder will be detected and used automatically.
+- If this is unacceptable and you know what you're doing, you can use a software-based decoder. This fork builds [openh264-js](https://github.com/MrCreativ3001/openh264-js) in CI (`scripts/build-openh264-decoder.sh`) and `npm run build` copies `web/libopenh264/decoder.js` into `dist/libopenh264/decoder.js`. The release server serves that path as `/libopenh264/decoder.js` from the `static/` folder. The decoder is detected and used automatically.
 
 ## Config
 The config file is under `server/config.json` relative to the executable.
