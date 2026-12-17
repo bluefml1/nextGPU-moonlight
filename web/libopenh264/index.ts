@@ -1,6 +1,5 @@
 // See https://github.com/MrCreativ3001/openh264-js
-
-// You'll need to compile the decoder yourself because I don't want to distribute it.
+// decoder.js is produced by scripts/build-openh264-decoder.sh and copied to dist/ by npm run build.
 
 import { MainModule } from "./decoder.js";
 

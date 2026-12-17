@@ -13,11 +13,13 @@ import { getLocalStreamSettings, setLocalStreamSettings, StreamSettingsComponent
 import { setTouchContextMenuEnabled } from "./polyfill/ios_right_click.js";
 import { buildUrl } from "./config_.js";
 import { setStyle as setPageStyle } from "./styles/index.js";
+import { startSessionCancelWatcher } from "./session_cancel_watcher.js";
 
 async function startApp() {
     setTouchContextMenuEnabled(true)
 
     const api = await getApi()
+    startSessionCancelWatcher(api)
 
     const rootElement = document.getElementById("root");
     if (rootElement == null) {

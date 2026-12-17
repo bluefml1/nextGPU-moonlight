@@ -41,6 +41,11 @@ export function showErrorPopup(message: string, fatal: boolean = false, errorObj
 
 // TODO: wtf am i doing here? why fatal = that?
 function handleError(event: ErrorEvent) {
+    const message = event.message || ""
+    if (message.includes("ResizeObserver loop")) {
+        return
+    }
+
     const fatal = event instanceof FetchError
 
     showErrorPopup(`${event.error}`, fatal, event)

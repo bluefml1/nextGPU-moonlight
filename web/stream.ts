@@ -1,24 +1,25 @@
 import "./polyfill/index.js"
 import { Api, getApi } from "./api.js";
+import { buildUrl } from "./config_.js";
+import { redirectToThankYou, startSessionCancelWatcher } from "./session_cancel_watcher.js";
 import { Component } from "./component/index.js";
 import { showErrorPopup } from "./component/error.js";
-import { InfoEvent, Stream } from "./stream/index.js"
+import { InfoEvent, StartupStep, StartupTransport, Stream } from "./stream/index.js"
 import { getModalBackground, Modal, showMessage, showModal } from "./component/modal/index.js";
 import { getSidebarDragOffsetY, getSidebarRoot, isSidebarExtended, setSidebar, setSidebarExtended, setSidebarStyle, Sidebar } from "./component/sidebar/index.js";
-import { defaultStreamInputConfig, MouseMode, ScreenKeyboardSetVisibleEvent, StreamInputConfig } from "./stream/input.js";
+import { defaultStreamInputConfig, MouseMode, ScreenKeyboardSetVisibleEvent, StreamInputConfig, SoftwareCursorMotion } from "./stream/input.js";
 import {
-    exportAppSettingsToFile,
     getSettingsForApp,
-    importAppSettingsFromJson,
     loadStaticAppSettingsFile,
     setSettingsForApp,
 } from "./app_settings.js";
-import { Settings, StreamSettingsComponent } from "./component/settings_menu.js";
-import { setStyle as setPageStyle } from "./styles/index.js";
+import { Settings } from "./component/settings_menu.js";
 import { SelectComponent } from "./component/input.js";
 import { LogMessageType, StreamCapabilities, StreamKeys, StreamKeyModifiers } from "./api_bindings.js";
 import { ScreenKeyboard, TextEvent } from "./screen_keyboard.js";
 import { VirtualControllerOverlay } from "./virtual_controller_overlay.js";
+import { MobileFabMenu } from "./mobile_fab_menu.js";
+import { SoftwareCursor } from "./software_cursor.js";
 import { FormModal } from "./component/modal/form.js";
 import { StreamStatsData } from "./stream/stats.js";
 import { MoonlightLoadingScreen, MoonlightPointerLockOverlay } from "./stream_overlays.js";
@@ -30,9 +31,17 @@ import {
 } from "./component/realtime_bitrate_hud.js"
 import {
     getBitrateTierForSettings,
+    persistStreamProfileChoice,
     snapBitrateMbpsForTier,
 } from "./stream_profile_presets.js"
-import { streamDebugLine, streamLogMatches, streamLogStartsWith, streamT } from "./stream_locale.js"
+import {
+    detectStreamLocale,
+    setStreamLocale,
+    streamDebugLine,
+    streamLogMatches,
+    streamLogStartsWith,
+    streamT,
+} from "./stream_locale.js"
 import {
     applyStreamDocumentTitle,
     getStreamMachineLabel,
@@ -40,14 +49,74 @@ import {
     streamLoadingTitle,
 } from "./stream_label.js"
 
-/** Matches stream index.ts — host bitrate POST feedback from streamer. */
-const MOONLIGHT_BITRATE_LOG_PREFIX = "[Moonlight][Bitrate]"
+const RESTART_SETTLE_MS = 1_000
+const STARTUP_MAX_ATTEMPTS = 3
+const STARTUP_RETRY_PAUSE_MS = 2_500
+const STARTUP_CLOSE_LIMIT_MS = 3_000
+const STARTUP_IDR_REQUEST_AFTER_MS = 5_000
+const STARTUP_CREEP_PER_SECOND = 0.3
+const STARTUP_HIDE_AFTER_CONNECTED_MS = 500
+
+const STARTUP_STEP_LABEL_KEY: Record<StartupStep, string> = {
+    connect: "loading.step.connecting",
+    appCheck: "loading.step.checkingMachine",
+    prep: "loading.step.preparingSession",
+    clean: "loading.step.cleaningSession",
+    launchStreamer: "loading.step.launchingStreamer",
+    negotiate: "loading.step.negotiating",
+    startStream: "loading.step.launchingApp",
+    hostLaunch: "loading.step.launchingApp",
+    stages: "loading.step.startingStream",
+    decoders: "loading.step.preparingVideo",
+    firstFrame: "loading.step.preparingVideo",
+}
+
+/** Creep never passes the next milestone the stream would report for this step. */
+function startupNextMilestone(step: StartupStep, realPercent: number): number {
+    switch (step) {
+        case "connect": return 5
+        case "appCheck": return 15
+        case "prep": return 22
+        case "clean": return 22
+        case "launchStreamer": return 32
+        case "negotiate": return Math.min(realPercent + 3, 45)
+        case "startStream": return 50
+        case "hostLaunch": return 53
+        case "stages": return Math.min(realPercent + 3, 90)
+        case "decoders": return 95
+        case "firstFrame": return 100
+    }
+}
+
+type StartStreamOptions = {
+    /** Silent background retry: keep the overlay and progress as they are. */
+    silent?: boolean
+    transportHint?: StartupTransport
+}
 
 /** When false, skip `runStreamProfileGate` — stream uses `default_settings.ts` / saved mlSettings only (no picker, no `?profile=` merge from `stream_profile_presets.ts`). */
 const ENABLE_STREAM_PROFILE_GATE = true
 
 /** Persisted stream viewer mouse/touch mode (separate from `mlSettings`). */
 const ML_STREAM_INPUT_MODES_KEY = "mlStreamInputModes"
+/** Persisted stream HUD cluster visibility — phone FAB only (`"0"` / `"1"`). */
+const ML_STREAM_HUD_VISIBLE_PHONE_KEY = "ml.streamHudVisible.phone"
+/** @deprecated Migrated to {@link ML_STREAM_HUD_VISIBLE_PHONE_KEY}. */
+const ML_STREAM_HUD_VISIBLE_LEGACY_KEY = "ml.streamHudVisible"
+
+function loadPhoneStreamHudVisible(): boolean {
+    try {
+        let raw = localStorage.getItem(ML_STREAM_HUD_VISIBLE_PHONE_KEY)
+        if (raw == null) {
+            raw = localStorage.getItem(ML_STREAM_HUD_VISIBLE_LEGACY_KEY)
+        }
+        if (raw === "0") return false
+        if (raw === "1") return true
+    } catch {
+        /* ignore */
+    }
+    return false
+}
 
 function isPhoneLikeDevice(): boolean {
     try {
@@ -80,7 +149,7 @@ function mergePersistedStreamInputModes(base: StreamInputConfig): StreamInputCon
         if (o.mouseMode === "relative" || o.mouseMode === "follow" || o.mouseMode === "pointAndDrag") {
             base.mouseMode = o.mouseMode
         }
-        if (o.touchMode === "touch" || o.touchMode === "mouseRelative" || o.touchMode === "pointAndDrag") {
+        if (o.touchMode === "touch" || o.touchMode === "mouseRelative" || o.touchMode === "pointAndDrag" || o.touchMode === "mouseFollow") {
             base.touchMode = o.touchMode
         }
     } catch {
@@ -340,9 +409,16 @@ class StreamRecoveryOverlay {
 }
 
 async function startApp() {
-    await initStreamMachineLabel()
+    const labelPromise = initStreamMachineLabel()
+
+    const queryParams = new URLSearchParams(location.search)
+    const hostIdStr = queryParams.get("hostId")
+    const parsedHostId = hostIdStr != null ? Number.parseInt(hostIdStr) : Number.NaN
 
     const api = await getApi()
+    startSessionCancelWatcher(api, Number.isFinite(parsedHostId) ? parsedHostId : undefined)
+
+    await labelPromise
 
     const rootElement = document.getElementById("root");
     if (rootElement == null) {
@@ -350,10 +426,6 @@ async function startApp() {
         return;
     }
 
-    // Get Host and App via Query
-    const queryParams = new URLSearchParams(location.search)
-
-    const hostIdStr = queryParams.get("hostId")
     const appIdStr = queryParams.get("appId")
     if (hostIdStr == null || appIdStr == null) {
         await showMessage(streamT("bootstrap.missingIds"))
@@ -361,13 +433,25 @@ async function startApp() {
         window.close()
         return
     }
-    const hostId = Number.parseInt(hostIdStr)
+    const hostId = parsedHostId
     const appId = Number.parseInt(appIdStr)
 
     await loadStaticAppSettingsFile()
 
     if (ENABLE_STREAM_PROFILE_GATE) {
-        await runStreamProfileGate(queryParams)
+        // Phone: always Performance — skip the profile picker.
+        if (isPhoneLikeDevice()) {
+            try {
+                if (!localStorage.getItem("mlStreamLocale")) {
+                    setStreamLocale(detectStreamLocale())
+                }
+            } catch {
+                setStreamLocale(detectStreamLocale())
+            }
+            persistStreamProfileChoice("performance")
+        } else {
+            await runStreamProfileGate(queryParams)
+        }
     }
 
     // event propagation on overlays
@@ -469,6 +553,28 @@ class ViewerApp implements Component {
     private startupConnectionResolved = false
     private hasConnectedOnce = false
 
+    /** Bumped per attempt and on failure; info events from older attempts are dropped. */
+    private startupAttemptId = 0
+    private startupAttempt = 1
+    private startupInProgress = false
+    private restartInFlight = false
+    /** Shown percent when the current attempt started; the attempt's own 0..100 maps into base..99. */
+    private attemptBase = 0
+    private attemptRealPercent = 0
+    private shownPercent = 0
+    private shownLabel = ""
+    private currentStep: StartupStep = "connect"
+    private lastProgressAt = 0
+    private lastCreepAt = 0
+    private decodersReadyAt: number | null = null
+    private idrRequestedThisAttempt = false
+    private startupWatchdog: ReturnType<typeof setInterval> | null = null
+    private startupFailureChecksActive = false
+    private pendingRetryToken = 0
+    private lastStartupFatalMessage: string | null = null
+    private startupHideTimer: ReturnType<typeof setTimeout> | null = null
+    private frameLoopsStarted = false
+
     private devConnectionLog: DevStreamConnectionLog | null = null
     private devConnectionLogPoll: ReturnType<typeof setInterval> | null = null
     private lastSidebarAnchorKey = ""
@@ -478,6 +584,8 @@ class ViewerApp implements Component {
     private quickDockPostTransitionTimer: ReturnType<typeof setTimeout> | null = null
     private readonly windowResizeForQuickDock = () => {
         this.scheduleSyncSettingsQuickButtonDock()
+        this.refreshSoftwareCursorClampRect()
+        this.syncFullscreenToggleButtonPosition()
     }
     private readonly sidebarBackgroundTransitionDock = (ev: Event) => {
         const te = ev as TransitionEvent
@@ -489,8 +597,9 @@ class ViewerApp implements Component {
         }
         this.syncSettingsQuickButtonDockPosition()
     }
-    private keyboardFallbackButton: HTMLButtonElement | null = null
-    private controllerFallbackButton: HTMLButtonElement | null = null
+    private mobileFabMenu: MobileFabMenu | null = null
+    private streamHudVisible = true
+    private softwareCursor = new SoftwareCursor()
     private virtualControllerOverlay: VirtualControllerOverlay
     private fullscreenToggleButton: HTMLButtonElement | null = null
     private overlayHudTray: HTMLDivElement | null = null
@@ -500,13 +609,15 @@ class ViewerApp implements Component {
     private overlayBitrateRange: HTMLInputElement | null = null
     private realtimeBitrateHud: RealtimeBitrateHud | null = null
     private statsControlsGroup: HTMLDivElement | null = null
-    private bitrateToastStack: HTMLDivElement | null = null
     private fullscreenToggleButtonManualPosition = false
     private fullscreenToggleButtonDragging = false
-    private overlayHudToolbar: HTMLDivElement | null = null
     private overlayHudStatsSlot: HTMLDivElement | null = null
     private hudTrayQualityRestoreBtn: HTMLButtonElement | null = null
     private hudTrayStatsRestoreBtn: HTMLButtonElement | null = null
+    private hudTrayMicBtn: HTMLButtonElement | null = null
+    private hudTrayMicWrap: HTMLElement | null = null
+    private hudTrayMicPanel: HTMLElement | null = null
+    private hudTrayMicLongPressTimer: number | null = null
     private overlayHudDragHandle: HTMLDivElement | null = null
     private hudTrayDragPointerId: number | null = null
     private hudTrayDragCaptureEl: HTMLElement | null = null
@@ -516,6 +627,16 @@ class ViewerApp implements Component {
     private hudTrayDragOffsetY = 0
     private hudTrayDragWasDragging = false
     private hudTrayDragSuppressClickUntilMs = 0
+    /** PC-only: cursor is over the HUD tray (Stats/Quality hover reveal). */
+    private hudTrayBitrateOpen = false
+    private hudTrayEvents: AbortController | null = null
+    private hudTrayResizeObserver: ResizeObserver | null = null
+    private hudTrayResizeFrame: number | null = null
+    /**
+     * Compact toolbar pose at position A, captured when the first overlay panel opens.
+     * Restored only when both Stats and Quality are closed — so both open-order flows return to A.
+     */
+    private hudTrayOriginPose: { left: number; top: number; width: number; height: number } | null = null
 
     private readonly streamConnectionConsoleLogger = new StreamConnectionInfoConsoleLogger()
 
@@ -534,17 +655,12 @@ class ViewerApp implements Component {
     private syncSettingsQuickButtonVisibility() {
         const button = this.settingsQuickButton
         if (!button) return
-        if (isPhoneLikeDevice()) {
-            button.style.display = "none"
-            this.syncKeyboardFallbackButtonVisibility()
-            return
+        // The HUD toolbar provides the Moonlight Settings button.
+        button.style.display = "none"
+        this.syncMobileFabMenuVisibility()
+        if (!isPhoneLikeDevice()) {
+            this.scheduleSyncSettingsQuickButtonDock()
         }
-        // Keep quick arrow visible on touch/tablet devices in fullscreen so it can toggle keyboard.
-        button.style.display = this.isFullscreen() ? "none" : "flex"
-        // In fullscreen, keep arrow above any overlay layers so taps always reach it.
-        button.style.zIndex = this.isFullscreen() ? "200000" : "200000"
-        this.syncKeyboardFallbackButtonVisibility()
-        this.scheduleSyncSettingsQuickButtonDock()
     }
 
     private scheduleSyncSettingsQuickButtonDock() {
@@ -602,15 +718,119 @@ class ViewerApp implements Component {
         }
     }
 
-    private syncKeyboardFallbackButtonVisibility() {
+    private syncMobileFabMenuVisibility() {
         const show = isPhoneLikeDevice()
-        const kb = this.keyboardFallbackButton
-        if (kb) {
-            kb.style.display = show ? "flex" : "none"
+        if (show) {
+            this.ensureMobileFabMenu()
         }
-        const ctl = this.controllerFallbackButton
-        if (ctl) {
-            ctl.style.display = show ? "flex" : "none"
+        this.mobileFabMenu?.setVisible(show)
+        if (show) {
+            this.syncMobileFabActiveState()
+        }
+    }
+
+    syncMobileFabActiveState() {
+        if (!this.mobileFabMenu) return
+        const screenKeyboard = this.sidebar?.getScreenKeyboard()
+        this.mobileFabMenu.setActiveState({
+            keyboard: !!(screenKeyboard?.isVisible() || screenKeyboard?.isActuallyVisible()),
+            controller: !!this.virtualControllerOverlay?.isVisible(),
+            hud: this.streamHudVisible,
+            mouseFollow: this.inputConfig.touchMode === "mouseFollow",
+        })
+    }
+
+    private applyStreamHudVisibility() {
+        const cluster = this.overlayHudCluster
+        const hudShown = isPhoneLikeDevice() ? this.streamHudVisible : true
+        if (cluster) {
+            // Match CSS `.video-overlay-hud-cluster { display: flex }` when shown.
+            // Must use explicit values — `syncFullscreenToggleButtonPosition` also writes display.
+            cluster.style.display = hudShown ? "flex" : "none"
+        }
+        if (hudShown) {
+            this.syncHudTrayToolbarButtons()
+        }
+        // Always run so the 500ms stats timer cannot force the cluster back to flex while hidden.
+        this.syncFullscreenToggleButtonPosition()
+        this.syncMobileFabActiveState()
+    }
+
+    private toggleStreamHudFromFab() {
+        this.streamHudVisible = !this.streamHudVisible
+        try {
+            localStorage.setItem(ML_STREAM_HUD_VISIBLE_PHONE_KEY, this.streamHudVisible ? "1" : "0")
+        } catch {
+            /* quota / private mode */
+        }
+        this.applyStreamHudVisibility()
+    }
+
+    private togglePhoneMouseModeFromFab() {
+        const config = { ...this.getInputConfig() }
+        if (config.touchMode === "touch") {
+            config.mouseMode = "follow"
+            config.touchMode = "mouseFollow"
+        } else {
+            config.touchMode = "touch"
+        }
+        this.setInputConfig(config)
+        this.sidebar.syncInputModeSelects()
+        this.syncMobileFabActiveState()
+    }
+
+    private shouldShowSoftwareCursor(): boolean {
+        // Overlay is phone FAB / mouse-follow only. PC uses CSS cursor on the stream surface.
+        if (!isPhoneLikeDevice()) {
+            return false
+        }
+        // Pure touch UI: no overlay
+        if (this.inputConfig.touchMode === "touch") {
+            return false
+        }
+        // Pointer lock is relative-only UI; overlay would drift from host OS cursor
+        if (document.pointerLockElement) {
+            return false
+        }
+        // Host reports cursor hidden (game / exclusive) → no client overlay
+        if (this.latestHostCursorHidden) {
+            return false
+        }
+        // Host cursor visible (or no packet yet): show local software cursor (default arrow until shape arrives)
+        return true
+    }
+
+    private syncSoftwareCursorVisibility(opts?: { recenter?: boolean }) {
+        const visible = this.shouldShowSoftwareCursor()
+        if (visible) {
+            this.refreshSoftwareCursorClampRect()
+        }
+        this.softwareCursor.setVisible(visible, {
+            recenter: opts?.recenter ?? (visible && !this.softwareCursor.isVisible()),
+        })
+        // Avoid double cursor: hide browser arrow while the overlay is the single visible cursor
+        this.syncInputSurfaceCursorNone(visible)
+    }
+
+    private syncInputSurfaceCursorNone(hideBrowserCursor: boolean) {
+        const inputEl = document.getElementById("input")
+        if (!inputEl) return
+        inputEl.classList.toggle("hide-cursor", hideBrowserCursor)
+    }
+
+    private refreshSoftwareCursorClampRect() {
+        const inputEl = document.getElementById("input")
+        if (!inputEl) return
+        this.softwareCursor.setClampRect(inputEl.getBoundingClientRect())
+    }
+
+    private onSoftwareCursorMotion = (motion: SoftwareCursorMotion) => {
+        this.softwareCursor.setClampRect(motion.rect)
+        if (!this.softwareCursor.isVisible()) return
+        if (motion.kind === "relative") {
+            this.softwareCursor.moveByClient(motion.dx, motion.dy)
+        } else {
+            this.softwareCursor.setPositionClient(motion.x, motion.y)
         }
     }
 
@@ -688,34 +908,25 @@ class ViewerApp implements Component {
         }
         tray.style.position = "fixed"
         tray.style.zIndex = "70"
+        if (!this.streamHudVisible && isPhoneLikeDevice()) {
+            tray.style.display = "none"
+            button.style.display = "none"
+            return
+        }
         tray.style.display = "flex"
         if (isPhoneLikeDevice()) {
             button.style.display = "none"
         } else {
             button.style.display = "inline-grid"
         }
-        const statsVisible = !this.statsDiv.hidden && !this.statsClosed
-        const topBarHeight = this.statsTopBar.getBoundingClientRect().height
-        const toolbarHeight = this.overlayHudToolbar?.getBoundingClientRect().height ?? 0
-        const rowHeight = statsVisible ? topBarHeight : toolbarHeight
-        const targetSize = Math.round(Math.min(56, Math.max(28, rowHeight || 30)))
-        if (!isPhoneLikeDevice()) {
-            button.style.width = `${targetSize}px`
-            button.style.minWidth = `${targetSize}px`
-            button.style.maxWidth = `${targetSize}px`
-            button.style.height = `${targetSize}px`
-            button.style.minHeight = `${targetSize}px`
-            button.style.maxHeight = `${targetSize}px`
-            button.style.fontSize = `${Math.round(targetSize * 0.44)}px`
-        }
         if (this.fullscreenToggleButtonDragging) {
             return
         }
-        const trayWidth = tray.offsetWidth || 200
-        const trayHeight = tray.offsetHeight || targetSize
-        const viewportWidth = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0)
-        const viewportHeight = Math.max(document.documentElement.clientHeight || 0, window.innerHeight || 0)
         if (this.fullscreenToggleButtonManualPosition) {
+            const trayWidth = tray.offsetWidth || 200
+            const trayHeight = tray.offsetHeight || 30
+            const viewportWidth = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0)
+            const viewportHeight = Math.max(document.documentElement.clientHeight || 0, window.innerHeight || 0)
             const left = Number.parseFloat(tray.style.left || "0")
             const top = Number.parseFloat(tray.style.top || "0")
             const maxLeft = Math.max(8, viewportWidth - trayWidth - 8)
@@ -730,6 +941,111 @@ class ViewerApp implements Component {
         tray.style.left = "auto"
         tray.style.top = "12px"
         tray.style.right = "12px"
+    }
+
+    private isBitrateHudOpen(): boolean {
+        return this.hudTrayBitrateOpen && getSettingsForApp(this.getAppId()).showStreamBitrateHud !== false
+    }
+
+    private isStatsHudOpen(): boolean {
+        return !this.statsDiv.hidden && !this.statsClosed
+    }
+
+    /**
+     * Place the tray after a size change by keeping the nearest screen edges stable
+     * (so an expanded panel stays on-screen). Final close restores {@link hudTrayOriginPose}.
+     */
+    private withHudTrayEdgeAnchorsPreserved(update: () => void): void {
+        const tray = this.getOverlayHudDragEl()
+        if (!tray || this.fullscreenToggleButtonDragging) {
+            update()
+            return
+        }
+        const before = tray.getBoundingClientRect()
+        const viewportWidth = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0)
+        const viewportHeight = Math.max(document.documentElement.clientHeight || 0, window.innerHeight || 0)
+        const distLeft = before.left
+        const distRight = viewportWidth - before.right
+        const distTop = before.top
+        const distBottom = viewportHeight - before.bottom
+        const anchorRight = distRight <= distLeft
+        const anchorBottom = distBottom <= distTop
+        const anchorX = anchorRight ? before.right : before.left
+        const anchorY = anchorBottom ? before.bottom : before.top
+        update()
+        void tray.offsetWidth
+        if (!this.fullscreenToggleButtonManualPosition) {
+            tray.style.left = "auto"
+            tray.style.top = "12px"
+            tray.style.right = "12px"
+            return
+        }
+        const width = tray.offsetWidth || Math.max(1, before.width)
+        const height = tray.offsetHeight || Math.max(1, before.height)
+        const maxLeft = Math.max(8, viewportWidth - width - 8)
+        const maxTop = Math.max(8, viewportHeight - height - 8)
+        const nextLeft = Math.min(Math.max(8, anchorRight ? anchorX - width : anchorX), maxLeft)
+        const nextTop = Math.min(Math.max(8, anchorBottom ? anchorY - height : anchorY), maxTop)
+        tray.style.right = "auto"
+        tray.style.left = `${Math.round(nextLeft)}px`
+        tray.style.top = `${Math.round(nextTop)}px`
+    }
+
+    /** Capture position A once — only when opening the first overlay from the compact toolbar. */
+    private ensureHudTrayOriginPose(): void {
+        if (this.hudTrayOriginPose) return
+        const tray = this.getOverlayHudDragEl()
+        if (!tray) return
+        const rect = tray.getBoundingClientRect()
+        this.hudTrayOriginPose = {
+            left: rect.left,
+            top: rect.top,
+            width: rect.width,
+            height: rect.height,
+        }
+        this.fullscreenToggleButtonManualPosition = true
+        tray.style.right = "auto"
+        tray.style.left = `${Math.round(rect.left)}px`
+        tray.style.top = `${Math.round(rect.top)}px`
+    }
+
+    private syncHudTrayPosesAfterDrag(): void {
+        const tray = this.getOverlayHudDragEl()
+        if (!tray || !this.hudTrayOriginPose) return
+        const rect = tray.getBoundingClientRect()
+        const viewportWidth = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0)
+        const viewportHeight = Math.max(document.documentElement.clientHeight || 0, window.innerHeight || 0)
+        const anchorRight = viewportWidth - rect.right <= rect.left
+        const anchorBottom = viewportHeight - rect.bottom <= rect.top
+        const pose = this.hudTrayOriginPose
+        this.hudTrayOriginPose = {
+            left: anchorRight ? rect.right - pose.width : rect.left,
+            top: anchorBottom ? rect.bottom - pose.height : rect.top,
+            width: pose.width,
+            height: pose.height,
+        }
+    }
+
+    /** Restore position A only when both Stats and Quality are closed. */
+    private restoreHudTrayOriginPoseIfIdle(): void {
+        if (this.isBitrateHudOpen() || this.isStatsHudOpen()) return
+        const pose = this.hudTrayOriginPose
+        this.hudTrayOriginPose = null
+        const tray = this.getOverlayHudDragEl()
+        if (!pose || !tray) return
+        void tray.offsetWidth
+        const width = tray.offsetWidth || pose.width || 200
+        const height = tray.offsetHeight || pose.height || 36
+        const viewportWidth = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0)
+        const viewportHeight = Math.max(document.documentElement.clientHeight || 0, window.innerHeight || 0)
+        const maxLeft = Math.max(8, viewportWidth - width - 8)
+        const maxTop = Math.max(8, viewportHeight - height - 8)
+        const nextLeft = Math.min(Math.max(8, pose.left), maxLeft)
+        const nextTop = Math.min(Math.max(8, pose.top), maxTop)
+        this.fullscreenToggleButtonManualPosition = true
+        tray.style.right = "auto"
+        tray.style.left = `${Math.round(nextLeft)}px`
+        tray.style.top = `${Math.round(nextTop)}px`
     }
 
     private syncOverlayBitrateRangeFromSettings(): void {
@@ -747,7 +1063,7 @@ class ViewerApp implements Component {
 
     private async applyOverlayBitrate(mbps: number): Promise<void> {
         const hud = this.realtimeBitrateHud
-        if (!hud) return
+        if (!hud || this.restartInFlight || this.startupInProgress) return
         this.clearBitrateApplyDismissTimer()
         if (this.overlayBitrateApplyBtn) {
             this.overlayBitrateApplyBtn.hidden = true
@@ -763,8 +1079,9 @@ class ViewerApp implements Component {
             this.overlayBitrateApplyBtn.disabled = true
         }
         try {
-            await this.restartStreamWithNewSettings(settings)
-            hud.setCommitted(snapped)
+            if (await this.restartStreamWithNewSettings(settings)) {
+                hud.setCommitted(snapped)
+            }
         } finally {
             hud.setApplyBusy(false)
             if (this.overlayBitrateApplyBtn) {
@@ -778,30 +1095,34 @@ class ViewerApp implements Component {
 
     /** Show/hide Quality and Stats restore controls next to the bitrate HUD. */
     private syncHudTrayToolbarButtons(): void {
-        const s = getSettingsForApp(this.getAppId())
-        const showBitrate = s?.showStreamBitrateHud !== false
+        const showBitrate = this.isBitrateHudOpen()
         if (this.realtimeBitrateHud) {
             this.realtimeBitrateHud.root.style.display = showBitrate ? "" : "none"
         }
-        if (this.hudTrayQualityRestoreBtn) {
-            this.hudTrayQualityRestoreBtn.style.display = showBitrate ? "none" : ""
+        if (this.overlayHudTray) {
+            this.overlayHudTray.classList.toggle("video-overlay-hud-tray--bitrate-open", showBitrate)
         }
+        const streamStats = this.getStream()?.getStats()
+        this.hudTrayQualityRestoreBtn?.setAttribute("aria-expanded", String(showBitrate))
         if (this.hudTrayStatsRestoreBtn) {
-            const streamStats = this.getStream()?.getStats()
-            this.hudTrayStatsRestoreBtn.style.display = streamStats && this.statsDiv.hidden ? "" : "none"
+            this.hudTrayStatsRestoreBtn.disabled = !streamStats
+            this.hudTrayStatsRestoreBtn.setAttribute("aria-expanded", String(this.isStatsHudOpen()))
         }
     }
 
     private reopenStreamStatsFromTray(): void {
         const stats = this.getStream()?.getStats()
         if (!stats) return
-        this.statsClosed = false
-        this.statsDiv.hidden = false
-        if (!stats.isEnabled()) {
-            stats.setEnabled(true)
-        }
-        this.syncHudTrayToolbarButtons()
-        this.syncFullscreenToggleButtonPosition()
+        this.ensureHudTrayOriginPose()
+        this.withHudTrayEdgeAnchorsPreserved(() => {
+            this.statsClosed = false
+            this.statsDiv.hidden = false
+            if (!stats.isEnabled()) {
+                stats.setEnabled(true)
+            }
+            this.syncHudTrayToolbarButtons()
+            this.syncFullscreenToggleButtonPosition()
+        })
     }
 
     private startHudTrayDrag(event: PointerEvent, captureEl: HTMLElement): void {
@@ -809,7 +1130,6 @@ class ViewerApp implements Component {
         if (!hudTray || event.button !== 0) return
         if (this.hudTrayDragPointerId !== null) return
         this.fullscreenToggleButtonDragging = true
-        this.fullscreenToggleButtonManualPosition = true
         this.hudTrayDragPointerId = event.pointerId
         this.hudTrayDragWasDragging = false
         this.hudTrayDragCaptureEl = captureEl
@@ -818,9 +1138,6 @@ class ViewerApp implements Component {
         this.hudTrayDragStartY = event.clientY
         this.hudTrayDragOffsetX = event.clientX - rect.left
         this.hudTrayDragOffsetY = event.clientY - rect.top
-        hudTray.style.right = "auto"
-        hudTray.style.left = `${Math.round(rect.left)}px`
-        hudTray.style.top = `${Math.round(rect.top)}px`
         captureEl.setPointerCapture(event.pointerId)
         document.addEventListener("pointermove", this.onHudTrayDragPointerMove)
         document.addEventListener("pointerup", this.onHudTrayDragPointerEnd)
@@ -843,6 +1160,7 @@ class ViewerApp implements Component {
             this.hudTrayDragWasDragging = true
         }
         if (!this.hudTrayDragWasDragging) return
+        this.fullscreenToggleButtonManualPosition = true
         const viewportWidth = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0)
         const viewportHeight = Math.max(document.documentElement.clientHeight || 0, window.innerHeight || 0)
         const trayW = hudTray.offsetWidth || 200
@@ -870,6 +1188,7 @@ class ViewerApp implements Component {
         document.removeEventListener("pointercancel", this.onHudTrayDragPointerEnd)
         if (this.hudTrayDragWasDragging) {
             this.hudTrayDragSuppressClickUntilMs = Date.now() + 500
+            this.syncHudTrayPosesAfterDrag()
         }
         this.hudTrayDragWasDragging = false
         this.statsDiv.classList.remove("video-stats-dragging")
@@ -884,10 +1203,76 @@ class ViewerApp implements Component {
 
         const hudTray = document.createElement("div")
         hudTray.classList.add("video-overlay-hud-tray")
+        hudTray.id = "ml-stream-hud"
+        const phone = isPhoneLikeDevice()
+        const launcher = document.createElement("button")
+        launcher.type = "button"
+        launcher.className = "video-overlay-hud-launcher"
+        launcher.title = streamT("hud.controls")
+        launcher.setAttribute("aria-label", launcher.title)
+        launcher.setAttribute("aria-controls", hudTray.id)
+        launcher.hidden = phone
+        hudCluster.classList.toggle("video-overlay-hud-cluster--phone", phone)
+
+        let compactPosition: { left: string; top: string; right: string; manual: boolean } | null = null
+        const setTrayOpen = (open: boolean) => {
+            const anchor = open && hudTray.hidden ? launcher.getBoundingClientRect() : null
+            if (open && hudTray.hidden) {
+                compactPosition = {
+                    left: hudCluster.style.left,
+                    top: hudCluster.style.top,
+                    right: hudCluster.style.right,
+                    manual: this.fullscreenToggleButtonManualPosition,
+                }
+            }
+            if (anchor) {
+                hudCluster.classList.toggle("video-overlay-hud-cluster--expand-right",
+                    anchor.left + anchor.width / 2 < window.innerWidth / 2)
+            }
+            hudTray.hidden = !open
+            if (anchor && compactPosition?.manual) {
+                const moved = launcher.getBoundingClientRect()
+                hudCluster.style.left = `${Math.round(hudCluster.getBoundingClientRect().left + anchor.left - moved.left)}px`
+            }
+            launcher.setAttribute("aria-expanded", String(open))
+            if (!open && compactPosition) {
+                hudCluster.style.left = compactPosition.left
+                hudCluster.style.top = compactPosition.top
+                hudCluster.style.right = compactPosition.right
+                this.fullscreenToggleButtonManualPosition = compactPosition.manual
+                this.hudTrayOriginPose = null
+                compactPosition = null
+            }
+            this.syncFullscreenToggleButtonPosition()
+        }
+        setTrayOpen(true)
+        launcher.addEventListener("pointerdown", (event) => {
+            if (!hudTray.hidden || event.button !== 0) return
+            this.hudTrayDragSuppressClickUntilMs = 0
+            this.startHudTrayDrag(event, launcher)
+        })
+        launcher.addEventListener("click", (event) => {
+            if (event.detail > 0 && Date.now() < this.hudTrayDragSuppressClickUntilMs) return
+            setTrayOpen(Boolean(hudTray.hidden))
+        })
+
+        this.hudTrayEvents = new AbortController()
+        hudCluster.addEventListener("keydown", (event) => {
+            if (phone || event.key !== "Escape" || hudTray.hidden) return
+            event.preventDefault()
+            event.stopPropagation()
+            setTrayOpen(false)
+            launcher.focus()
+        })
+
         const toolbar = document.createElement("div")
         toolbar.classList.add("video-overlay-hud-tray__toolbar")
+        const bitrateRow = document.createElement("div")
+        bitrateRow.className = "video-overlay-hud-tray__bitrate"
+        bitrateRow.id = "ml-stream-hud-bitrate"
         const statsSlot = document.createElement("div")
         statsSlot.classList.add("video-overlay-hud-tray__stats")
+        statsSlot.id = "ml-stream-hud-stats"
 
         const dragHandle = document.createElement("div")
         dragHandle.className = "video-overlay-hud-tray__drag-handle"
@@ -914,10 +1299,21 @@ class ViewerApp implements Component {
             onPendingChange: () => this.onBitrateHudPendingChange(),
             onDirtyChange: (dirty) => this.syncOverlayBitrateApplyButton(dirty),
             onCloseRequested: () => {
+                this.hudTrayBitrateOpen = false
                 const s = getSettingsForApp(this.getAppId())
                 s.showStreamBitrateHud = false
                 setSettingsForApp(this.getAppId(), s)
-                this.refreshStreamOverlayBitrate()
+                this.realtimeBitrateHud?.setExpanded(false)
+                if (this.isStatsHudOpen()) {
+                    this.withHudTrayEdgeAnchorsPreserved(() => {
+                        this.refreshStreamOverlayBitrate()
+                        this.syncHudTrayToolbarButtons()
+                        this.syncFullscreenToggleButtonPosition()
+                    })
+                } else {
+                    this.refreshStreamOverlayBitrate()
+                    this.restoreHudTrayOriginPoseIfIdle()
+                }
             },
         })
         bitrateHud.setDisabled(true)
@@ -935,14 +1331,22 @@ class ViewerApp implements Component {
         const qualityBtn = document.createElement("button")
         qualityBtn.type = "button"
         qualityBtn.className = "video-overlay-hud-tray__tool-btn video-overlay-hud-tray__tool-btn--quality"
-        qualityBtn.setAttribute("aria-label", "Show stream quality / bitrate control")
-        qualityBtn.title = "Show bitrate control"
         qualityBtn.textContent = streamT("hud.quality")
+        qualityBtn.setAttribute("aria-controls", bitrateRow.id)
         qualityBtn.addEventListener("click", () => {
+            this.hudTrayBitrateOpen = !this.isBitrateHudOpen()
+            if (!this.hudTrayBitrateOpen) {
+                this.refreshStreamOverlayBitrate()
+                this.restoreHudTrayOriginPoseIfIdle()
+                return
+            }
             const s = getSettingsForApp(this.getAppId())
             s.showStreamBitrateHud = true
             setSettingsForApp(this.getAppId(), s)
-            this.refreshStreamOverlayBitrate()
+            this.ensureHudTrayOriginPose()
+            this.withHudTrayEdgeAnchorsPreserved(() => {
+                this.refreshStreamOverlayBitrate()
+            })
         })
 
         const statsBtn = document.createElement("button")
@@ -951,7 +1355,225 @@ class ViewerApp implements Component {
         statsBtn.setAttribute("aria-label", "Show stream stats")
         statsBtn.title = "Show stream stats"
         statsBtn.textContent = streamT("hud.stats")
-        statsBtn.addEventListener("click", () => this.reopenStreamStatsFromTray())
+        statsBtn.setAttribute("aria-controls", statsSlot.id)
+        statsBtn.addEventListener("click", () => {
+            if (this.isStatsHudOpen()) this.statsCloseButton.click()
+            else this.reopenStreamStatsFromTray()
+        })
+
+        const micWrap = document.createElement("div")
+        micWrap.className = "video-overlay-hud-tray__mic"
+        const micBtn = document.createElement("button")
+        micBtn.type = "button"
+        micBtn.className = "video-overlay-hud-tray__tool-btn video-overlay-hud-tray__tool-btn--mic"
+        micBtn.innerHTML =
+            '<svg class="video-overlay-hud-tray__mic-icon" viewBox="0 0 24 24" aria-hidden="true">' +
+            '<path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/>' +
+            '<line class="video-overlay-hud-tray__mic-slash" x1="4" y1="4" x2="20" y2="20" ' +
+            'stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>' +
+            "</svg>"
+
+        const micPanel = document.createElement("div")
+        micPanel.className = "video-overlay-hud-tray__mic-panel"
+        micPanel.id = "ml-stream-mic-options"
+        micPanel.hidden = true
+        micPanel.setAttribute("role", "group")
+        micPanel.setAttribute("aria-label", streamT("hud.micDspTitle"))
+        const micPanelTitle = document.createElement("div")
+        micPanelTitle.className = "video-overlay-hud-tray__mic-panel-title"
+        micPanelTitle.textContent = streamT("hud.micDspTitle")
+        micPanel.appendChild(micPanelTitle)
+
+        const micOptionsBtn = document.createElement("button")
+        micOptionsBtn.type = "button"
+        micOptionsBtn.className = "video-overlay-hud-tray__tool-btn video-overlay-hud-tray__tool-btn--mic-options"
+        micOptionsBtn.title = streamT("hud.micDspTitle")
+        micOptionsBtn.setAttribute("aria-label", micOptionsBtn.title)
+        micOptionsBtn.setAttribute("aria-controls", micPanel.id)
+        micOptionsBtn.setAttribute("aria-expanded", "false")
+
+        const mkCheck = (id: string, labelKey: string) => {
+            const row = document.createElement("label")
+            row.className = "video-overlay-hud-tray__mic-panel-row"
+            const input = document.createElement("input")
+            input.type = "checkbox"
+            input.className = "video-overlay-hud-tray__mic-check"
+            input.id = id
+            const box = document.createElement("span")
+            box.className = "video-overlay-hud-tray__mic-check-ui"
+            box.setAttribute("aria-hidden", "true")
+            const span = document.createElement("span")
+            span.className = "video-overlay-hud-tray__mic-check-label"
+            span.textContent = streamT(labelKey)
+            row.appendChild(input)
+            row.appendChild(box)
+            row.appendChild(span)
+            return { row, input }
+        }
+        const aec = mkCheck("hud-mic-aec", "hud.micEchoCancellation")
+        const ns = mkCheck("hud-mic-ns", "hud.micNoiseSuppression")
+        const gainRow = document.createElement("div")
+        gainRow.className = "video-overlay-hud-tray__mic-panel-row video-overlay-hud-tray__mic-panel-row--gain"
+        const gainLabel = document.createElement("span")
+        gainLabel.className = "video-overlay-hud-tray__mic-gain-label"
+        const gainValue = document.createElement("span")
+        gainValue.className = "video-overlay-hud-tray__mic-gain-value"
+        gainValue.textContent = "100%"
+        const gainHead = document.createElement("div")
+        gainHead.className = "video-overlay-hud-tray__mic-gain-head"
+        gainLabel.textContent = streamT("hud.micAutoGainControl")
+        gainHead.appendChild(gainLabel)
+        gainHead.appendChild(gainValue)
+        const gainTrack = document.createElement("div")
+        gainTrack.className = "video-overlay-hud-tray__mic-gain-track"
+        const gainFill = document.createElement("div")
+        gainFill.className = "video-overlay-hud-tray__mic-gain-fill"
+        const gainInput = document.createElement("input")
+        gainInput.type = "range"
+        gainInput.className = "video-overlay-hud-tray__mic-gain-range"
+        gainInput.min = "100"
+        gainInput.max = "200"
+        gainInput.step = "5"
+        gainInput.value = "100"
+        gainInput.id = "hud-mic-gain"
+        gainInput.setAttribute("aria-label", streamT("hud.micAutoGainControl"))
+        gainTrack.appendChild(gainFill)
+        gainTrack.appendChild(gainInput)
+        gainRow.appendChild(gainHead)
+        gainRow.appendChild(gainTrack)
+
+        micPanel.appendChild(aec.row)
+        micPanel.appendChild(ns.row)
+        micPanel.appendChild(gainRow)
+
+        const syncGainFill = () => {
+            const min = Number(gainInput.min) || 100
+            const max = Number(gainInput.max) || 200
+            const val = Number(gainInput.value) || min
+            const pct = max <= min ? 0 : ((val - min) / (max - min)) * 100
+            gainFill.style.width = `${pct}%`
+        }
+
+        const positionMicPanel = () => {
+            micWrap.classList.remove(
+                "video-overlay-hud-tray__mic--panel-below",
+                "video-overlay-hud-tray__mic--panel-above",
+                "video-overlay-hud-tray__mic--panel-align-start",
+                "video-overlay-hud-tray__mic--panel-align-end",
+            )
+            // Default: below the tray so top-of-screen HUDs stay readable.
+            micWrap.classList.add("video-overlay-hud-tray__mic--panel-below")
+            const wrapRect = micWrap.getBoundingClientRect()
+            const panelH = Math.max(micPanel.offsetHeight, 120)
+            const panelW = Math.max(micPanel.offsetWidth, 200)
+            const gap = 10
+            const spaceBelow = window.innerHeight - wrapRect.bottom
+            const spaceAbove = wrapRect.top
+            // Prefer below; flip above only when below cannot fit and above has more room.
+            if (spaceBelow < panelH + gap && spaceAbove > spaceBelow && spaceAbove >= panelH + gap) {
+                micWrap.classList.remove("video-overlay-hud-tray__mic--panel-below")
+                micWrap.classList.add("video-overlay-hud-tray__mic--panel-above")
+            }
+            const centerX = wrapRect.left + wrapRect.width / 2
+            if (centerX - panelW / 2 < 8) {
+                micWrap.classList.add("video-overlay-hud-tray__mic--panel-align-start")
+            } else if (centerX + panelW / 2 > window.innerWidth - 8) {
+                micWrap.classList.add("video-overlay-hud-tray__mic--panel-align-end")
+            }
+        }
+
+        const showMicPanel = () => {
+            const stream = this.getStream()
+            const dsp = stream?.getClientMicDsp?.() ?? {
+                echoCancellation: false,
+                noiseSuppression: false,
+                gainPercent: 100,
+            }
+            aec.input.checked = dsp.echoCancellation
+            ns.input.checked = dsp.noiseSuppression
+            gainInput.value = String(dsp.gainPercent)
+            gainValue.textContent = `${dsp.gainPercent}%`
+            syncGainFill()
+            micPanel.hidden = false
+            micWrap.classList.add("video-overlay-hud-tray__mic--open")
+            micOptionsBtn.setAttribute("aria-expanded", "true")
+            positionMicPanel()
+        }
+        const hideMicPanel = () => {
+            micPanel.hidden = true
+            micWrap.classList.remove("video-overlay-hud-tray__mic--open")
+            micOptionsBtn.setAttribute("aria-expanded", "false")
+        }
+        micOptionsBtn.addEventListener("click", () => {
+            if (micPanel.hidden) showMicPanel()
+            else hideMicPanel()
+        })
+        document.addEventListener("pointerdown", (event) => {
+            if (!micPanel.hidden && event.target instanceof Node && !micWrap.contains(event.target)) hideMicPanel()
+        }, { capture: true, signal: this.hudTrayEvents.signal })
+        micWrap.addEventListener("keydown", (event) => {
+            if (event.key !== "Escape" || micPanel.hidden) return
+            event.preventDefault()
+            event.stopPropagation()
+            hideMicPanel()
+            micOptionsBtn.focus()
+        })
+        let micLongPressOpenedPanel = false
+        micBtn.addEventListener("pointerdown", (e) => {
+            if (e.pointerType !== "touch") return
+            micLongPressOpenedPanel = false
+            if (this.hudTrayMicLongPressTimer != null) {
+                window.clearTimeout(this.hudTrayMicLongPressTimer)
+            }
+            this.hudTrayMicLongPressTimer = window.setTimeout(() => {
+                this.hudTrayMicLongPressTimer = null
+                micLongPressOpenedPanel = true
+                showMicPanel()
+            }, 420)
+        })
+        const clearMicLongPress = () => {
+            if (this.hudTrayMicLongPressTimer != null) {
+                window.clearTimeout(this.hudTrayMicLongPressTimer)
+                this.hudTrayMicLongPressTimer = null
+            }
+        }
+        micBtn.addEventListener("pointerup", clearMicLongPress)
+        micBtn.addEventListener("pointercancel", clearMicLongPress)
+        micBtn.addEventListener("click", () => {
+            if (Date.now() < this.hudTrayDragSuppressClickUntilMs) return
+            if (micLongPressOpenedPanel) {
+                micLongPressOpenedPanel = false
+                return
+            }
+            const stream = this.getStream()
+            if (!stream?.hasClientMicrophone()) {
+                micBtn.title = streamT("hud.micUnavailable")
+                return
+            }
+            const nextMuted = !stream.isClientMicrophoneMuted()
+            stream.setClientMicrophoneMuted(nextMuted)
+            this.syncHudMicButton()
+        })
+        micPanel.addEventListener("click", (e) => e.stopPropagation())
+        micPanel.addEventListener("pointerdown", (e) => e.stopPropagation())
+
+        aec.input.addEventListener("change", () => {
+            void this.getStream()?.setClientMicDsp?.({ echoCancellation: aec.input.checked })
+        })
+        ns.input.addEventListener("change", () => {
+            void this.getStream()?.setClientMicDsp?.({ noiseSuppression: ns.input.checked })
+        })
+        gainInput.addEventListener("input", () => {
+            const pct = Number(gainInput.value) || 100
+            gainValue.textContent = `${pct}%`
+            syncGainFill()
+            void this.getStream()?.setClientMicDsp?.({ gainPercent: pct })
+        })
+        syncGainFill()
+
+        micWrap.appendChild(micBtn)
+        micWrap.appendChild(micOptionsBtn)
+        micWrap.appendChild(micPanel)
 
         const button = document.createElement("button")
         button.type = "button"
@@ -985,230 +1607,110 @@ class ViewerApp implements Component {
         bitrateApplyBtn.addEventListener("pointerdown", (e) => e.stopPropagation())
 
         toolbar.appendChild(dragHandle)
-        toolbar.appendChild(bitrateHud.root)
-        toolbar.appendChild(bitrateApplyBtn)
+        toolbar.appendChild(qualityBtn)
+        toolbar.appendChild(micWrap)
+        const settingsBtn = document.createElement("button")
+        settingsBtn.type = "button"
+        settingsBtn.className = "video-overlay-hud-tray__tool-btn video-overlay-hud-tray__tool-btn--settings"
+        settingsBtn.title = streamT("hud.settings")
+        settingsBtn.setAttribute("aria-label", settingsBtn.title)
+        settingsBtn.setAttribute("aria-haspopup", "dialog")
+        settingsBtn.addEventListener("click", () => this.requestStreamControls())
+        toolbar.appendChild(settingsBtn)
         toolbar.appendChild(statsBtn)
         toolbar.appendChild(button)
-        toolbar.appendChild(qualityBtn)
         hudTray.appendChild(toolbar)
+        bitrateRow.appendChild(bitrateHud.root)
+        bitrateRow.appendChild(bitrateApplyBtn)
+        hudTray.appendChild(bitrateRow)
         hudTray.appendChild(statsSlot)
 
+        hudCluster.appendChild(launcher)
         hudCluster.appendChild(hudTray)
 
         this.statsControlsGroup?.appendChild(hudCluster)
         this.overlayHudCluster = hudCluster
+        if (typeof ResizeObserver !== "undefined") {
+            this.hudTrayResizeObserver = new ResizeObserver(() => {
+                if (this.hudTrayResizeFrame !== null) return
+                this.hudTrayResizeFrame = requestAnimationFrame(() => {
+                    this.hudTrayResizeFrame = null
+                    if (this.fullscreenToggleButtonManualPosition) this.syncFullscreenToggleButtonPosition()
+                    if (!micPanel.hidden) positionMicPanel()
+                })
+            })
+            this.hudTrayResizeObserver.observe(hudCluster)
+        }
         this.overlayHudTray = hudTray
         this.overlayBitrateApplyBtn = bitrateApplyBtn
-        this.overlayHudToolbar = toolbar
         this.overlayHudStatsSlot = statsSlot
         this.overlayHudDragHandle = dragHandle
         this.hudTrayQualityRestoreBtn = qualityBtn
         this.hudTrayStatsRestoreBtn = statsBtn
+        this.hudTrayMicBtn = micBtn
+        this.hudTrayMicWrap = micWrap
+        this.hudTrayMicPanel = micPanel
         this.overlayBitrateRange = bitrateHud.range
         this.realtimeBitrateHud = bitrateHud
         this.fullscreenToggleButton = button
         this.syncHudTrayToolbarButtons()
+        this.syncHudMicButton()
         this.syncFullscreenToggleButtonLabel()
         this.syncFullscreenToggleButtonPosition()
+        this.applyStreamHudVisibility()
     }
 
-    private ensureKeyboardFallbackButton() {
-        if (this.keyboardFallbackButton) return
-        const button = document.createElement("button")
-        button.type = "button"
-        button.id = "ml-keyboard-fallback-button"
-        button.setAttribute("aria-label", "Toggle keyboard")
-        button.title = "Toggle keyboard"
-        const keyboardIcon = document.createElement("img")
-        keyboardIcon.src = "resources/nextgpu-keyboard.svg"
-        keyboardIcon.alt = ""
-        keyboardIcon.setAttribute("aria-hidden", "true")
-        keyboardIcon.style.width = "15px"
-        keyboardIcon.style.height = "15px"
-        keyboardIcon.style.display = "block"
-        button.appendChild(keyboardIcon)
-        button.style.cssText =
-            "position:fixed;right:68px;bottom:72px;z-index:210000;display:none;" +
-            "width:32px;height:32px;padding:0;border-radius:8px;border:1px solid rgba(255,255,255,.78);" +
-            "background:rgba(0,0,0,.92);" +
-            "box-shadow:0 12px 24px rgba(0,0,0,.48),0 0 0 1px rgba(255,255,255,.08) inset;" +
-            "align-items:center;justify-content:center;cursor:pointer;touch-action:none"
-        const toggleKeyboard = () => {
-            const screenKeyboard = this.sidebar.getScreenKeyboard()
-            if (screenKeyboard.isVisible() || screenKeyboard.isActuallyVisible()) {
-                screenKeyboard.hide()
-            } else {
-                setSidebarExtended(false)
-                screenKeyboard.show()
-            }
-        }
-        let dragPointerId: number | null = null
-        let dragStartX = 0
-        let dragStartY = 0
-        let dragOffsetX = 0
-        let dragOffsetY = 0
-        let dragged = false
-        let suppressClickUntilMs = 0
-        const DRAG_THRESHOLD = 6
-        const onDocumentPointerMove = (event: PointerEvent) => {
-            if (dragPointerId == null || event.pointerId !== dragPointerId) return
-            const dx = event.clientX - dragStartX
-            const dy = event.clientY - dragStartY
-            if (!dragged && (Math.abs(dx) > DRAG_THRESHOLD || Math.abs(dy) > DRAG_THRESHOLD)) {
-                dragged = true
-            }
-            if (!dragged) return
-            const vw = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0)
-            const vh = Math.max(document.documentElement.clientHeight || 0, window.innerHeight || 0)
-            const nextLeft = Math.max(8, Math.min(vw - button.offsetWidth - 8, event.clientX - dragOffsetX))
-            const nextTop = Math.max(8, Math.min(vh - button.offsetHeight - 8, event.clientY - dragOffsetY))
-            button.style.right = "auto"
-            button.style.bottom = "auto"
-            button.style.left = `${nextLeft}px`
-            button.style.top = `${nextTop}px`
-        }
-        const onDocumentPointerEnd = (event: PointerEvent) => {
-            if (dragPointerId == null || event.pointerId !== dragPointerId) return
-            dragPointerId = null
-            document.removeEventListener("pointermove", onDocumentPointerMove)
-            document.removeEventListener("pointerup", onDocumentPointerEnd)
-            document.removeEventListener("pointercancel", onDocumentPointerEnd)
-            if (dragged) {
-                event.preventDefault()
-                event.stopImmediatePropagation()
-                dragged = false
-                suppressClickUntilMs = Date.now() + 500
-                return
-            }
-            suppressClickUntilMs = Date.now() + 500
-            toggleKeyboard()
-        }
-        button.addEventListener("pointerdown", (event: PointerEvent) => {
-            dragPointerId = event.pointerId
-            dragged = false
-            const rect = button.getBoundingClientRect()
-            dragStartX = event.clientX
-            dragStartY = event.clientY
-            dragOffsetX = event.clientX - rect.left
-            dragOffsetY = event.clientY - rect.top
-            document.addEventListener("pointermove", onDocumentPointerMove)
-            document.addEventListener("pointerup", onDocumentPointerEnd)
-            document.addEventListener("pointercancel", onDocumentPointerEnd)
-        })
-        button.addEventListener("keydown", (event: KeyboardEvent) => {
-            if (event.key !== "Enter" && event.key !== " ") return
-            event.preventDefault()
-            toggleKeyboard()
-        })
-        button.addEventListener("click", (event: MouseEvent) => {
-            if (dragged) return
-            if (Date.now() < suppressClickUntilMs) return
-            event.preventDefault()
-            toggleKeyboard()
-        })
-        document.body.appendChild(button)
-        this.keyboardFallbackButton = button
-        this.syncKeyboardFallbackButtonVisibility()
+    private syncHudMicButton(): void {
+        const btn = this.hudTrayMicBtn
+        if (!btn) return
+        const stream = this.getStream()
+        const hasMic = !!stream?.hasClientMicrophone()
+        btn.disabled = !hasMic
+        const muted = !hasMic || !!stream?.isClientMicrophoneMuted()
+        btn.title = !hasMic
+            ? streamT("hud.micUnavailable")
+            : muted
+                ? streamT("hud.micUnmute")
+                : streamT("hud.micMute")
+        btn.setAttribute("aria-label", btn.title)
+        btn.setAttribute("aria-pressed", String(hasMic && !muted))
+        btn.classList.toggle("video-overlay-hud-tray__tool-btn--mic-muted", muted)
+        this.hudTrayMicWrap?.classList.toggle("video-overlay-hud-tray__mic--muted", muted)
+        this.hudTrayMicWrap?.classList.toggle("video-overlay-hud-tray__mic--unavailable", !hasMic)
     }
 
-    private ensureControllerFallbackButton() {
-        if (this.controllerFallbackButton) return
-        const button = document.createElement("button")
-        button.type = "button"
-        button.id = "ml-controller-fallback-button"
-        button.setAttribute("aria-label", "Toggle on-screen controller")
-        button.title = "On-screen controller"
-        const icon = document.createElement("img")
-        icon.src = "resources/game-controller.svg"
-        icon.alt = ""
-        icon.setAttribute("aria-hidden", "true")
-        icon.style.width = "15px"
-        icon.style.height = "15px"
-        icon.style.display = "block"
-        icon.style.filter = "brightness(0) invert(1)"
-        button.appendChild(icon)
-        button.style.cssText =
-            "position:fixed;right:108px;bottom:72px;z-index:210000;display:none;" +
-            "width:32px;height:32px;padding:0;border-radius:8px;border:1px solid rgba(255,255,255,.78);" +
-            "background:rgba(0,0,0,.92);" +
-            "box-shadow:0 12px 24px rgba(0,0,0,.48),0 0 0 1px rgba(255,255,255,.08) inset;" +
-            "align-items:center;justify-content:center;cursor:pointer;touch-action:none"
-        const toggleController = () => {
-            const vc = this.virtualControllerOverlay
-            if (vc.isVisible()) {
-                vc.hide()
-            } else {
-                setSidebarExtended(false)
-                vc.show()
-            }
-        }
-        let dragPointerId: number | null = null
-        let dragStartX = 0
-        let dragStartY = 0
-        let dragOffsetX = 0
-        let dragOffsetY = 0
-        let dragged = false
-        let suppressClickUntilMs = 0
-        const DRAG_THRESHOLD = 6
-        const onDocumentPointerMove = (event: PointerEvent) => {
-            if (dragPointerId == null || event.pointerId !== dragPointerId) return
-            const dx = event.clientX - dragStartX
-            const dy = event.clientY - dragStartY
-            if (!dragged && (Math.abs(dx) > DRAG_THRESHOLD || Math.abs(dy) > DRAG_THRESHOLD)) {
-                dragged = true
-            }
-            if (!dragged) return
-            const vw = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0)
-            const vh = Math.max(document.documentElement.clientHeight || 0, window.innerHeight || 0)
-            const nextLeft = Math.max(8, Math.min(vw - button.offsetWidth - 8, event.clientX - dragOffsetX))
-            const nextTop = Math.max(8, Math.min(vh - button.offsetHeight - 8, event.clientY - dragOffsetY))
-            button.style.right = "auto"
-            button.style.bottom = "auto"
-            button.style.left = `${nextLeft}px`
-            button.style.top = `${nextTop}px`
-        }
-        const onDocumentPointerEnd = (event: PointerEvent) => {
-            if (dragPointerId == null || event.pointerId !== dragPointerId) return
-            dragPointerId = null
-            document.removeEventListener("pointermove", onDocumentPointerMove)
-            document.removeEventListener("pointerup", onDocumentPointerEnd)
-            document.removeEventListener("pointercancel", onDocumentPointerEnd)
-            if (dragged) {
-                event.preventDefault()
-                event.stopImmediatePropagation()
-                dragged = false
-                suppressClickUntilMs = Date.now() + 500
-                return
-            }
-            suppressClickUntilMs = Date.now() + 500
-            toggleController()
-        }
-        button.addEventListener("pointerdown", (event: PointerEvent) => {
-            dragPointerId = event.pointerId
-            dragged = false
-            const rect = button.getBoundingClientRect()
-            dragStartX = event.clientX
-            dragStartY = event.clientY
-            dragOffsetX = event.clientX - rect.left
-            dragOffsetY = event.clientY - rect.top
-            document.addEventListener("pointermove", onDocumentPointerMove)
-            document.addEventListener("pointerup", onDocumentPointerEnd)
-            document.addEventListener("pointercancel", onDocumentPointerEnd)
+    private ensureMobileFabMenu() {
+        if (this.mobileFabMenu) return
+        this.streamHudVisible = loadPhoneStreamHudVisible()
+        const menu = new MobileFabMenu({
+            onKeyboard: () => {
+                const screenKeyboard = this.sidebar.getScreenKeyboard()
+                if (screenKeyboard.isVisible() || screenKeyboard.isActuallyVisible()) {
+                    screenKeyboard.hide()
+                } else {
+                    setSidebarExtended(false)
+                    screenKeyboard.show()
+                }
+                this.syncMobileFabActiveState()
+            },
+            onController: () => {
+                const vc = this.virtualControllerOverlay
+                if (vc.isVisible()) {
+                    vc.hide()
+                } else {
+                    setSidebarExtended(false)
+                    vc.show()
+                }
+                this.syncMobileFabActiveState()
+            },
+            onHud: () => this.toggleStreamHudFromFab(),
+            onMouse: () => this.togglePhoneMouseModeFromFab(),
+            onOpenChange: () => this.syncMobileFabActiveState(),
         })
-        button.addEventListener("keydown", (event: KeyboardEvent) => {
-            if (event.key !== "Enter" && event.key !== " ") return
-            event.preventDefault()
-            toggleController()
-        })
-        button.addEventListener("click", (event: MouseEvent) => {
-            if (dragged) return
-            if (Date.now() < suppressClickUntilMs) return
-            event.preventDefault()
-            toggleController()
-        })
-        document.body.appendChild(button)
-        this.controllerFallbackButton = button
-        this.syncKeyboardFallbackButtonVisibility()
+        menu.mount(document.body)
+        this.mobileFabMenu = menu
+        this.applyStreamHudVisibility()
+        this.syncMobileFabMenuVisibility()
     }
 
     private ensureSettingsQuickButton() {
@@ -1322,8 +1824,7 @@ class ViewerApp implements Component {
         })
         document.body.appendChild(button)
         this.settingsQuickButton = button
-        this.ensureKeyboardFallbackButton()
-        this.ensureControllerFallbackButton()
+        this.ensureMobileFabMenu()
         this.syncSettingsQuickButtonVisibility()
     }
 
@@ -1364,10 +1865,188 @@ class ViewerApp implements Component {
     private beginStartupOverlays() {
         this.loadingShownForCurrentStart = false
         this.startupConnectionResolved = false
+        this.cancelStartupTracking()
+        this.startupAttempt = 1
+        this.attemptBase = 0
+        this.attemptRealPercent = 0
+        this.shownPercent = 0
+        this.currentStep = "connect"
+        this.shownLabel = streamT(STARTUP_STEP_LABEL_KEY.connect)
+        this.lastStartupFatalMessage = null
         this.activateLoadingOverlayOnce()
+        MoonlightLoadingScreen.setProgress(0, this.shownLabel)
+    }
+
+    /** Stop the watchdog and any scheduled retry; used on success, final failure, user restart and unmount. */
+    private cancelStartupTracking() {
+        this.startupInProgress = false
+        this.startupFailureChecksActive = false
+        this.pendingRetryToken++
+        this.stopStartupWatchdog()
+        if (this.startupHideTimer != null) {
+            clearTimeout(this.startupHideTimer)
+            this.startupHideTimer = null
+        }
+    }
+
+    private beginStartupAttempt() {
+        const now = performance.now()
+        this.startupInProgress = true
+        this.startupFailureChecksActive = true
+        this.attemptBase = this.shownPercent
+        this.attemptRealPercent = 0
+        this.currentStep = "connect"
+        this.lastProgressAt = now
+        this.lastCreepAt = now
+        this.decodersReadyAt = null
+        this.idrRequestedThisAttempt = false
+        if (this.startupWatchdog == null) {
+            this.startupWatchdog = setInterval(() => this.onStartupWatchdogTick(), 1000)
+        }
+    }
+
+    private stopStartupWatchdog() {
+        if (this.startupWatchdog != null) {
+            clearInterval(this.startupWatchdog)
+            this.startupWatchdog = null
+        }
+    }
+
+    private mapAttemptPercent(realPercent: number): number {
+        return Math.min(99, this.attemptBase + (realPercent * (99 - this.attemptBase)) / 100)
+    }
+
+    private onStartupProgress(percent: number, step: StartupStep) {
+        if (!this.startupInProgress) return
+        const now = performance.now()
+        this.lastProgressAt = now
+        const stepChanged = step !== this.currentStep
+        this.currentStep = step
+        this.attemptRealPercent = Math.max(this.attemptRealPercent, percent)
+        if (step === "firstFrame" && this.decodersReadyAt == null) {
+            this.decodersReadyAt = now
+        }
+        const mapped = this.mapAttemptPercent(this.attemptRealPercent)
+        if (mapped > this.shownPercent) {
+            this.shownPercent = mapped
+            this.shownLabel = streamT(STARTUP_STEP_LABEL_KEY[step])
+        } else if (stepChanged) {
+            // Creep can already be past this step's percent (e.g. "clean" at 18% after a slow "prep").
+            this.shownLabel = streamT(STARTUP_STEP_LABEL_KEY[step])
+        }
+        MoonlightLoadingScreen.setProgress(this.shownPercent, this.shownLabel)
+    }
+
+    private onStartupWatchdogTick() {
+        if (!this.startupInProgress) {
+            this.stopStartupWatchdog()
+            return
+        }
+        const now = performance.now()
+
+        const elapsedSeconds = (now - this.lastCreepAt) / 1000
+        this.lastCreepAt = now
+        const creepCap = this.mapAttemptPercent(startupNextMilestone(this.currentStep, this.attemptRealPercent)) - 1
+        if (this.shownPercent < creepCap) {
+            this.shownPercent = Math.min(creepCap, this.shownPercent + STARTUP_CREEP_PER_SECOND * elapsedSeconds)
+            MoonlightLoadingScreen.setProgress(this.shownPercent, this.shownLabel)
+        }
+
+        if (!this.startupFailureChecksActive) return
+
+        if (
+            this.decodersReadyAt != null &&
+            !this.idrRequestedThisAttempt &&
+            now - this.decodersReadyAt >= STARTUP_IDR_REQUEST_AFTER_MS
+        ) {
+            this.idrRequestedThisAttempt = true
+            console.info("[Startup] no video frame yet, requesting a keyframe")
+            this.stream?.requestVideoIdr()
+        }
+    }
+
+    /** Runs at most once per attempt: the id bump drops every later event from the dying stream. */
+    private onStartupAttemptFailed(reason: string) {
+        if (!this.startupInProgress || !this.startupFailureChecksActive) return
+        this.startupFailureChecksActive = false
+        this.startupAttemptId++
+        console.info(`[Startup] attempt ${this.startupAttempt}/${STARTUP_MAX_ATTEMPTS} failed: ${reason}`)
+
+        if (this.startupAttempt < STARTUP_MAX_ATTEMPTS) {
+            void this.silentRestart()
+        } else {
+            this.failStartup()
+        }
+    }
+
+    private async silentRestart() {
+        const token = ++this.pendingRetryToken
+        const previous = this.stream
+        const transportHint = previous?.usedTransport
+        if (previous) {
+            this.stream = null
+            previous.unmount(this.div)
+            await Promise.race([
+                previous.close(),
+                new Promise<void>((resolve) => setTimeout(resolve, STARTUP_CLOSE_LIMIT_MS)),
+            ])
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, STARTUP_RETRY_PAUSE_MS))
+        if (token !== this.pendingRetryToken) return
+
+        this.startupAttempt++
+        console.info(
+            `[Startup] attempt ${this.startupAttempt}/${STARTUP_MAX_ATTEMPTS} starting` +
+            (transportHint && transportHint != "direct" ? ` (transport hint: ${transportHint})` : "")
+        )
+        const browserWidth = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0)
+        const browserHeight = Math.max(document.documentElement.clientHeight || 0, window.innerHeight || 0)
+        await this.startStream(this.hostId, this.appId, this.settings, [browserWidth, browserHeight], {
+            silent: true,
+            transportHint,
+        })
+    }
+
+    private failStartup(message?: string) {
+        this.cancelStartupTracking()
+        this.startupAttemptId++
+        const token = this.pendingRetryToken
+        this.latestConnectionState = "Failed"
+        console.info("[Startup] giving up")
+
+        const stream = this.stream
+        void stream?.close()
+
+        MoonlightLoadingScreen.setFailed(streamT("loading.step.failed"))
+        const popupMessage = message ?? this.lastStartupFatalMessage
+        if (popupMessage) {
+            showErrorPopup(popupMessage)
+        }
+        setTimeout(() => {
+            if (token !== this.pendingRetryToken) return
+            this.showConnectionRecovery(streamT("recovery.streamFailed"))
+        }, 900)
+    }
+
+    private onStartupFirstFrame() {
+        if (!this.startupInProgress) return
+        this.cancelStartupTracking()
+        this.hasConnectedOnce = true
+        this.startupConnectionResolved = true
+        this.latestConnectionState = "Connected"
+        this.recoveryOverlay.hide()
+        this.recoveryShown = false
+        this.shownPercent = 100
+        console.info(`[Startup] connected on attempt ${this.startupAttempt}/${STARTUP_MAX_ATTEMPTS}`)
+        MoonlightLoadingScreen.setProgress(100, streamT("loading.step.connected"))
+        this.startupHideTimer = setTimeout(() => {
+            this.startupHideTimer = null
+            MoonlightLoadingScreen.hide()
+        }, STARTUP_HIDE_AFTER_CONNECTED_MS)
     }
 
     private cleanupStartupOverlaysOnAbortOrUnmount() {
+        this.cancelStartupTracking()
         this.loadingShownForCurrentStart = false
         this.startupConnectionResolved = true
         MoonlightLoadingScreen.hide()
@@ -1482,6 +2161,10 @@ class ViewerApp implements Component {
             getStreamInput: () => this.getStream()?.getInput() ?? null,
             getScreenKeyboard: () => this.sidebar.getScreenKeyboard(),
         })
+        if (isPhoneLikeDevice()) {
+            this.softwareCursor.mount(document.body)
+        }
+        this.syncSoftwareCursorVisibility()
         setSidebar(this.sidebar)
         this.ensureSettingsQuickButton()
         window.addEventListener("resize", this.windowResizeForQuickDock)
@@ -1504,15 +2187,23 @@ class ViewerApp implements Component {
             this.statsMinimized = !this.statsMinimized
             localStorage.setItem("streamStatsMinimized", this.statsMinimized ? "1" : "0")
         })
-        this.statsCloseButton.classList.add("video-stats-action-btn")
+        this.statsCloseButton.classList.add("video-stats-action-btn", "video-stats-action-btn--close")
         this.statsCloseButton.type = "button"
         this.statsCloseButton.textContent = "×"
         this.statsCloseButton.addEventListener("click", () => {
             this.statsClosed = true
             this.statsDiv.hidden = true
             this.getStream()?.getStats().setEnabled(false)
-            this.syncHudTrayToolbarButtons()
-            this.syncFullscreenToggleButtonPosition()
+            if (this.isBitrateHudOpen()) {
+                this.withHudTrayEdgeAnchorsPreserved(() => {
+                    this.syncHudTrayToolbarButtons()
+                    this.syncFullscreenToggleButtonPosition()
+                })
+            } else {
+                this.syncHudTrayToolbarButtons()
+                this.syncFullscreenToggleButtonPosition()
+                this.restoreHudTrayOriginPoseIfIdle()
+            }
         })
         this.statsSummaryDiv.classList.add("video-stats-summary")
         this.statsDetailsDiv.classList.add("video-stats-details")
@@ -1550,12 +2241,11 @@ class ViewerApp implements Component {
                 this.lastBitrateMbps = null
             }
             this.syncHudTrayToolbarButtons()
-            this.syncFullscreenToggleButtonPosition()
         }, 500)
 
         this.recoveryOverlay = new StreamRecoveryOverlay(
             () => { void this.retryAfterConnectionIssue() },
-            () => this.openSettingsModal(),
+            () => this.requestStreamControls(),
             () => { void this.exitToLibrary() },
         )
 
@@ -1589,11 +2279,16 @@ class ViewerApp implements Component {
 
         window.addEventListener("blur", () => {
             this.releaseAllKeys("window blur")
+            this.stream?.getInput().markKeyboardLockSyncPending()
+        })
+        window.addEventListener("focus", () => {
+            this.stream?.getInput().markKeyboardLockSyncPending()
         })
         document.addEventListener("visibilitychange", () => {
             if (document.visibilityState !== "visible") {
                 this.releaseAllKeys("document hidden")
             }
+            this.stream?.getInput().markKeyboardLockSyncPending()
         })
         window.addEventListener("ml-modal-visibility", () => {
             this.releaseAllKeys("modal visibility changed")
@@ -1643,33 +2338,61 @@ class ViewerApp implements Component {
         element.addEventListener("touchmove", this.onTouchMove.bind(this), { passive: false })
     }
 
-    private async startStream(hostId: number, appId: number, settings: Settings, browserSize: [number, number]) {
+    private async startStream(
+        hostId: number,
+        appId: number,
+        settings: Settings,
+        browserSize: [number, number],
+        options: StartStreamOptions = {},
+    ) {
         // Anchor sidebar/icon to the right edge by default.
         setSidebarStyle({
             edge: "right",
         })
 
-        this.beginStartupOverlays()
-        this.recoveryOverlay.hide()
-        this.recoveryShown = false
+        if (!options.silent) {
+            this.beginStartupOverlays()
+            this.recoveryOverlay.hide()
+            this.recoveryShown = false
+        }
         this.latestConnectionState = "Connecting"
         this.hasConnectedOnce = false
+        this.beginStartupAttempt()
 
-        this.stream = new Stream(this.api, hostId, appId, settings, browserSize)
+        this.stream = new Stream(this.api, hostId, appId, settings, browserSize, {
+            transportHint: options.transportHint,
+        })
         // Apply viewer input config immediately (phone default touch mode, persisted modes, etc.)
         // so users don't need to manually reselect modes in the sidebar.
         this.stream.getInput().setConfig(this.inputConfig)
+        // Motion drives the phone software-cursor overlay only (PC uses native/CSS cursor).
+        this.stream.getInput().setSoftwareCursorMotionListener(
+            isPhoneLikeDevice() ? this.onSoftwareCursorMotion : null
+        )
 
-        // Add app info listener
-        this.stream.addInfoListener(this.onInfo.bind(this))
+        // Add app info listener; events from a replaced or failed attempt are dropped,
+        // except sessionCancelled which always redirects immediately.
+        const attemptId = ++this.startupAttemptId
+        this.stream.addInfoListener((event) => {
+            if (event.detail.type === "sessionCancelled") {
+                redirectToThankYou()
+                return
+            }
+            if (attemptId === this.startupAttemptId) {
+                void this.onInfo(event)
+            }
+        })
         this.stream.addInfoListener(this.streamConnectionConsoleLogger.onInfo.bind(this.streamConnectionConsoleLogger))
         if (this.devConnectionLog) {
             this.stream.addInfoListener(this.devConnectionLog.onInfo.bind(this.devConnectionLog))
         }
 
-        // Start animation frame loop
-        this.onTouchUpdate()
-        this.onGamepadUpdate()
+        // Start animation frame loops once; they keep rescheduling themselves.
+        if (!this.frameLoopsStarted) {
+            this.frameLoopsStarted = true
+            this.onTouchUpdate()
+            this.onGamepadUpdate()
+        }
 
         this.stream.getInput().addScreenKeyboardVisibleEvent(this.onScreenKeyboardSetVisible.bind(this))
 
@@ -1677,10 +2400,33 @@ class ViewerApp implements Component {
         this.moveSidebarRootIntoStreamLayer()
     }
 
-    private openSettingsModal() {
+    private openControlsModal() {
+        setSidebarExtended(false)
+        const sidebarRoot = getSidebarRoot()
+        const previousFocus = document.activeElement
+        sidebarRoot?.classList.add("sidebar-settings-hidden")
         this.recoveryOverlay.hide()
         this.recoveryShown = false
-        showModal(new SettingsPanelModal(this))
+        const clearSidebarHide = () => {
+            sidebarRoot?.classList.remove("sidebar-settings-hidden")
+            if (document.activeElement?.closest(".stream-controls-modal")) {
+                if (previousFocus instanceof HTMLElement && previousFocus.getClientRects().length > 0) {
+                    previousFocus.focus()
+                } else {
+                    this.overlayHudCluster?.querySelector<HTMLButtonElement>(".video-overlay-hud-launcher:not([hidden])")?.focus()
+                }
+            }
+        }
+        void showModal(new StreamControlsModal(this)).then(clearSidebarHide, clearSidebarHide)
+    }
+
+    requestStreamControls() {
+        this.openControlsModal()
+    }
+
+    applyControlSettings(settings: Pick<Settings, "controllerConfig">) {
+        Object.assign(this.settings, settings)
+        this.setInputConfig({ ...this.getInputConfig(), ...settings })
     }
 
     private async retryAfterConnectionIssue() {
@@ -1690,10 +2436,15 @@ class ViewerApp implements Component {
     }
 
     async exitToLibrary() {
+        this.cancelStartupTracking()
         const stream = this.stream
         if (stream) {
-            const success = await stream.stop()
-            if (!success) console.debug("Failed to close stream correctly")
+            try {
+                const success = await stream.stop()
+                if (!success) console.debug("Failed to close stream correctly")
+            } catch (err) {
+                console.debug("Failed to close stream correctly", err)
+            }
         }
         window.close()
     }
@@ -1714,8 +2465,27 @@ class ViewerApp implements Component {
         return this.hostId
     }
 
-    /** Graceful restart: stop current stream, then start again with new settings (no page refresh). */
-    async restartStreamWithNewSettings(settings: Settings): Promise<void> {
+    /**
+     * Graceful restart: stop current stream, then start again with new settings (no page refresh).
+     * Returns false when ignored because a startup or another restart is still running.
+     */
+    async restartStreamWithNewSettings(settings: Settings): Promise<boolean> {
+        if (this.restartInFlight || this.startupInProgress) {
+            console.info("[Stream]: restart ignored, a stream start is already in progress")
+            return false
+        }
+        this.restartInFlight = true
+        try {
+            await this.restartStreamNow(settings)
+        } finally {
+            this.restartInFlight = false
+        }
+        return true
+    }
+
+    private async restartStreamNow(settings: Settings): Promise<void> {
+        this.cancelStartupTracking()
+        this.startupAttemptId++
         const stream = this.stream
         if (stream) {
             this.releaseAllKeys("before stream restart")
@@ -1731,12 +2501,16 @@ class ViewerApp implements Component {
                 this.adaptivePointerLockReleaseTimer = null
             }
             this.adaptiveLog("reset adaptive mouse state (stream restart)")
-            const success = await stream.stop()
-            if (!success) {
-                console.debug("Restart: stream stop reported failure, continuing anyway")
-            }
-            stream.unmount(this.div)
+            this.syncSoftwareCursorVisibility()
+            this.beginStartupOverlays()
             this.stream = null
+            stream.unmount(this.div)
+            await Promise.race([
+                stream.close(),
+                new Promise<void>((resolve) => setTimeout(resolve, STARTUP_CLOSE_LIMIT_MS)),
+            ])
+            // Give the host time to end the old session before the new StartStream.
+            await new Promise<void>((resolve) => setTimeout(resolve, RESTART_SETTLE_MS))
         }
         this.settings = settings
         const browserWidth = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0)
@@ -1749,15 +2523,27 @@ class ViewerApp implements Component {
 
         if (data.type == "app") {
             applyStreamDocumentTitle()
+        } else if (data.type === "startupProgress") {
+            this.onStartupProgress(data.percent, data.step)
+        } else if (data.type === "firstVideoFrame") {
+            this.onStartupFirstFrame()
+        } else if (data.type === "transportClosed") {
+            if (this.startupInProgress) {
+                this.onStartupAttemptFailed(data.reason)
+            }
+        } else if (data.type === "sessionCancelled") {
+            redirectToThankYou()
         } else if (data.type == "connectionComplete") {
+            // The loading overlay and hasConnectedOnce wait for the first drawn video frame.
             this.latestConnectionState = "Connected"
-            this.hasConnectedOnce = true
-            this.startupConnectionResolved = true
             this.sidebar.onCapabilitiesChange(data.capabilities)
             this.virtualControllerOverlay.onStreamConnected()
-            MoonlightLoadingScreen.hide()
-            this.recoveryOverlay.hide()
-            this.recoveryShown = false
+            this.enableRealtimeBitrateHud()
+            this.syncHudMicButton()
+            // Mic capture finishes shortly after ICE; refresh crossed-out / available state.
+            window.setTimeout(() => this.syncHudMicButton(), 500)
+            window.setTimeout(() => this.syncHudMicButton(), 2000)
+            window.setTimeout(() => this.syncHudMicButton(), 5000)
         } else if (data.type === "generalChannelReady") {
             this.enableRealtimeBitrateHud()
         } else if (data.type == "hostCursorHidden") {
@@ -1800,6 +2586,15 @@ class ViewerApp implements Component {
                     this.adaptiveLog("visible host cursor, no auto pointer lock active")
                 }
             }
+            this.syncSoftwareCursorVisibility()
+        } else if (data.type == "hostCursorShape") {
+            // Phone overlay only; PC already applies the bitmap via CSS in Stream.applyHostCursorShape.
+            if (isPhoneLikeDevice() && data.frame) {
+                this.softwareCursor.setHostFrame(data.frame)
+            } else {
+                this.softwareCursor.clearHostFrame()
+            }
+            this.syncSoftwareCursorVisibility()
         } else if (data.type == "addDebugLine") {
             const message = data.line.trim()
             const isTerminalFatal =
@@ -1812,7 +2607,10 @@ class ViewerApp implements Component {
                 data.additional &&
                 (data.additional.type === "fatal" || data.additional.type === "fatalDescription")
             ) {
-                if (!this.hasConnectedOnce || isTerminalFatal) {
+                if (this.startupInProgress) {
+                    this.lastStartupFatalMessage = message
+                    this.onStartupAttemptFailed(message)
+                } else if (!this.hasConnectedOnce || isTerminalFatal) {
                     showErrorPopup(message)
                     this.latestConnectionState = "Failed"
                     this.showConnectionRecovery(streamT("recovery.streamFailed"))
@@ -1821,17 +2619,14 @@ class ViewerApp implements Component {
                     }
                 }
             } else if (data.additional?.type === "informError") {
-                const line = data.line
-                if (line.includes(MOONLIGHT_BITRATE_LOG_PREFIX)) {
-                    console.warn(line)
-                } else {
-                    showErrorPopup(line)
-                }
+                showErrorPopup(data.line)
             } else if (
                 streamLogMatches(message, "log.wsClosed") ||
                 streamLogMatches(message, "log.wsOrWebrtcError")
             ) {
-                if (!this.hasConnectedOnce) {
+                if (this.startupInProgress) {
+                    // Handled by the transportClosed event.
+                } else if (!this.hasConnectedOnce) {
                     this.latestConnectionState = "Disconnected"
                     this.showConnectionRecovery(streamT("recovery.connectionLost"))
                 }
@@ -1848,7 +2643,9 @@ class ViewerApp implements Component {
                 statusText.includes("terminated") ||
                 statusText.includes("failed") ||
                 (!this.hasConnectedOnce && statusText.includes("disconnected"))
-            if (shouldShowRecovery) {
+            if (shouldShowRecovery && this.startupInProgress) {
+                this.onStartupAttemptFailed(`connection status ${data.status}`)
+            } else if (shouldShowRecovery) {
                 if (this.hasConnectedOnce && this.realtimeBitrateHud) {
                     this.realtimeBitrateHud.setDisabled(true)
                 }
@@ -1858,23 +2655,7 @@ class ViewerApp implements Component {
             this.updateFileTransferProgressCircle(data.percent, data.loaded, data.total, data.source)
         } else if (data.type == "fileTransferProgressEnd") {
             this.hideFileTransferProgressCircleImmediate()
-        } else if (data.type === "bitrateRequestApplied") {
-            if (data.source === "overlaySlider" || data.source === "preset") {
-                this.showBitrateSentMiniToast(data.mbps, data.source)
-            }
-        } else if (data.type === "bitrateHostApplied") {
-            if (this.shouldShowBitrateHudToast(data.source)) {
-                this.showBitrateHostAppliedMiniToast(data.mbps)
-            }
-        } else if (data.type === "bitrateHostRejected") {
-            if (this.shouldShowBitrateHudToast(data.source)) {
-                this.showBitrateHostRejectedMiniToast(data.mbps, data.reason)
-            }
         }
-    }
-
-    private shouldShowBitrateHudToast(source: "overlaySlider" | "preset" | "settings" | "slider" | undefined): boolean {
-        return source === "overlaySlider" || source === "preset" || source === undefined
     }
 
     private enableRealtimeBitrateHud(): void {
@@ -1979,7 +2760,23 @@ class ViewerApp implements Component {
             } catch {
                 /* quota / private mode */
             }
+            this.syncMobileFabActiveState()
         }
+        this.syncSoftwareCursorVisibility({
+            recenter: this.inputConfig.touchMode === "mouseFollow" && prevTouch !== "mouseFollow",
+        })
+        if (this.inputConfig.touchMode === "mouseFollow" && prevTouch !== "mouseFollow") {
+            this.seedMouseFollowCursorFromStream()
+        }
+    }
+
+    private seedMouseFollowCursorFromStream() {
+        const inputEl = document.getElementById("input")
+        if (!inputEl) return
+        const rect = inputEl.getBoundingClientRect()
+        const cx = (rect.left + rect.right) / 2
+        const cy = (rect.top + rect.bottom) / 2
+        this.stream?.getInput().seedMouseFollowCursor(cx, cy, rect)
     }
 
     // Keyboard
@@ -2148,7 +2945,7 @@ class ViewerApp implements Component {
         if (targetElement.closest(".modal-settings-panel")) return true
         if (targetElement.closest("#sidebar-button")) return true
         if (targetElement.closest("#ml-settings-quick-button")) return true
-        if (targetElement.closest("#ml-keyboard-fallback-button")) return true
+        if (targetElement.closest("#ml-mobile-fab-menu")) return true
         if (targetElement.closest(".select-polyfill-list, .select-polyfill-display, .select-polyfill-wrapper")) {
             return true
         }
@@ -2707,11 +3504,13 @@ class ViewerApp implements Component {
                 this.hidePointerRelockNotice()
             }
             this.adaptiveLog(`pointer lock exited -> restored mouseMode=${this.inputConfig.mouseMode}`)
+            this.syncSoftwareCursorVisibility()
         } else {
             this.pendingEscRelockPrompt = false
             this.hideAdaptivePointerRelockOverlay()
             this.hidePointerRelockNotice()
             this.adaptiveLog("pointer lock entered")
+            this.syncSoftwareCursorVisibility()
         }
     }
 
@@ -2736,12 +3535,13 @@ class ViewerApp implements Component {
         if (this.settingsQuickButton?.parentElement) {
             this.settingsQuickButton.parentElement.removeChild(this.settingsQuickButton)
         }
-        if (this.keyboardFallbackButton?.parentElement) {
-            this.keyboardFallbackButton.parentElement.removeChild(this.keyboardFallbackButton)
+        if (this.mobileFabMenu) {
+            this.mobileFabMenu.unmount()
+            this.mobileFabMenu = null
         }
-        if (this.controllerFallbackButton?.parentElement) {
-            this.controllerFallbackButton.parentElement.removeChild(this.controllerFallbackButton)
-        }
+        this.softwareCursor.unmount()
+        this.stream?.getInput().setSoftwareCursorMotionListener(null)
+        this.syncInputSurfaceCursorNone(false)
         this.virtualControllerOverlay.hide()
         if (this.hudTrayDragPointerId !== null) {
             document.removeEventListener("pointermove", this.onHudTrayDragPointerMove)
@@ -2752,6 +3552,14 @@ class ViewerApp implements Component {
             this.fullscreenToggleButtonDragging = false
         }
         this.clearBitrateApplyDismissTimer()
+        this.hudTrayEvents?.abort()
+        this.hudTrayEvents = null
+        this.hudTrayResizeObserver?.disconnect()
+        this.hudTrayResizeObserver = null
+        if (this.hudTrayResizeFrame !== null) {
+            cancelAnimationFrame(this.hudTrayResizeFrame)
+            this.hudTrayResizeFrame = null
+        }
         if (this.overlayHudCluster?.parentElement) {
             this.overlayHudCluster.parentElement.removeChild(this.overlayHudCluster)
         } else if (this.overlayHudTray?.parentElement) {
@@ -2762,25 +3570,26 @@ class ViewerApp implements Component {
         if (this.statsControlsGroup?.parentElement) {
             this.statsControlsGroup.parentElement.removeChild(this.statsControlsGroup)
         }
-        if (this.bitrateToastStack?.parentElement) {
-            this.bitrateToastStack.parentElement.removeChild(this.bitrateToastStack)
-        }
         this.settingsQuickButton = null
-        this.keyboardFallbackButton = null
-        this.controllerFallbackButton = null
+        this.mobileFabMenu = null
         this.fullscreenToggleButton = null
         this.overlayHudTray = null
         this.overlayHudCluster = null
         this.overlayBitrateApplyBtn = null
-        this.overlayHudToolbar = null
         this.overlayHudStatsSlot = null
         this.hudTrayQualityRestoreBtn = null
         this.hudTrayStatsRestoreBtn = null
+        this.hudTrayMicBtn = null
+        this.hudTrayMicWrap = null
+        this.hudTrayMicPanel = null
+        if (this.hudTrayMicLongPressTimer != null) {
+            window.clearTimeout(this.hudTrayMicLongPressTimer)
+            this.hudTrayMicLongPressTimer = null
+        }
         this.overlayHudDragHandle = null
         this.overlayBitrateRange = null
         this.realtimeBitrateHud = null
         this.statsControlsGroup = null
-        this.bitrateToastStack = null
         this.fullscreenToggleButtonManualPosition = false
         this.fullscreenToggleButtonDragging = false
         if (this.keyWatchdogInterval != null) {
@@ -2803,6 +3612,7 @@ class ViewerApp implements Component {
             this.adaptivePointerLockReleaseTimer = null
         }
         this.adaptiveLog("reset adaptive mouse state (viewer app unmount)")
+        this.syncInputSurfaceCursorNone(false)
         this.releaseAllKeys("viewer app unmount")
         parent.removeChild(this.div)
     }
@@ -2910,6 +3720,17 @@ class ViewerApp implements Component {
         this.syncFullscreenToggleButtonPosition()
     }
     private connectionStatusLabel(statsData: StreamStatsData): string {
+        const level = this.connectionQualityLevel(statsData)
+        if (level === "veryBad") return streamT("stats.quality.veryBad")
+        if (level === "bad") return streamT("stats.quality.bad")
+        if (level === "normal") return streamT("stats.quality.normal")
+        if (level === "good") return streamT("stats.quality.good")
+        return streamT("stats.quality.veryGood")
+    }
+
+    private connectionQualityLevel(
+        statsData: StreamStatsData,
+    ): "veryBad" | "bad" | "normal" | "good" | "veryGood" {
         const latency = this.getConnectionLatencyMs(statsData)
         const packetLoss = typeof statsData.transport.webrtcPacketsLost === "number"
             ? statsData.transport.webrtcPacketsLost
@@ -2928,78 +3749,69 @@ class ViewerApp implements Component {
             : statsData.videoFps
 
         if ((latency != null && latency >= 120) || (lossPercent != null && lossPercent >= 8) || (jitter != null && jitter >= 20) || (fps != null && fps < 20)) {
-            return streamT("stats.quality.veryBad")
+            return "veryBad"
         }
         if ((latency != null && latency >= 80) || (lossPercent != null && lossPercent >= 4) || (jitter != null && jitter >= 12) || (fps != null && fps < 35)) {
-            return streamT("stats.quality.bad")
+            return "bad"
         }
         if ((latency != null && latency >= 55) || (lossPercent != null && lossPercent >= 2) || (jitter != null && jitter >= 8) || (fps != null && fps < 50)) {
-            return streamT("stats.quality.normal")
+            return "normal"
         }
         if ((latency != null && latency >= 35) || (lossPercent != null && lossPercent >= 0.6) || (jitter != null && jitter >= 4) || (fps != null && fps < 58)) {
-            return streamT("stats.quality.good")
+            return "good"
         }
-        return streamT("stats.quality.veryGood")
+        return "veryGood"
     }
 
-    private showBitrateToast(text: string, variant: "sent" | "applied" | "rejected") {
-        let stack = this.bitrateToastStack
-        if (!stack || !stack.parentElement) {
-            stack = document.createElement("div")
-            stack.className = "ml-bitrate-toast-stack"
-            stack.setAttribute("aria-live", "polite")
-            document.body.appendChild(stack)
-            this.bitrateToastStack = stack
+    /** Map a quality level / metric band to green / yellow / red. */
+    private statsValueTone(
+        level: "good" | "warn" | "bad" | "neutral" | "veryBad" | "normal" | "veryGood",
+    ): "good" | "warn" | "bad" | "neutral" {
+        if (level === "veryGood" || level === "good") return "good"
+        if (level === "normal" || level === "warn") return "warn"
+        if (level === "bad" || level === "veryBad") return "bad"
+        return "neutral"
+    }
+
+    private coloredStatsValue(text: string, tone: "good" | "warn" | "bad" | "neutral"): string {
+        const toneClass =
+            tone === "neutral" ? "video-stats-value" : `video-stats-value video-stats-value--${tone}`
+        return `<span class="${toneClass}">${text}</span>`
+    }
+
+    private toneForHigherBetter(value: number | null, badBelow: number, warnBelow: number): "good" | "warn" | "bad" | "neutral" {
+        if (value == null || !Number.isFinite(value)) return "neutral"
+        if (value < badBelow) return "bad"
+        if (value < warnBelow) return "warn"
+        return "good"
+    }
+
+    private toneForLowerBetter(value: number | null, warnAt: number, badAt: number): "good" | "warn" | "bad" | "neutral" {
+        if (value == null || !Number.isFinite(value)) return "neutral"
+        if (value >= badAt) return "bad"
+        if (value >= warnAt) return "warn"
+        return "good"
+    }
+
+    private toneForIcePairState(state: string): "good" | "warn" | "bad" | "neutral" {
+        const s = state.toLowerCase()
+        if (s.includes("succeed") || s.includes("connected") || s === "completed") return "good"
+        if (s.includes("fail") || s.includes("disconnect") || s.includes("closed")) return "bad"
+        if (s.includes("check") || s.includes("connect") || s.includes("new")) return "warn"
+        return "neutral"
+    }
+
+    private toneForBitrateVsTarget(
+        bitrate: number | null,
+        targetMbps: number | null | undefined,
+    ): "good" | "warn" | "bad" | "neutral" {
+        if (bitrate == null || targetMbps == null || !Number.isFinite(bitrate) || !Number.isFinite(targetMbps) || targetMbps <= 0) {
+            return "neutral"
         }
-        const toast = document.createElement("div")
-        const variantClass =
-            variant === "applied"
-                ? "ml-bitrate-toast--applied"
-                : variant === "rejected"
-                  ? "ml-bitrate-toast--rejected"
-                  : "ml-bitrate-toast--sent"
-        toast.className = `ml-bitrate-toast ${variantClass}`
-        toast.textContent = text
-        stack.appendChild(toast)
-        const dismissMs = variant === "sent" ? 2800 : 3200
-        window.setTimeout(() => {
-            toast.remove()
-            if (stack && stack.childElementCount === 0 && stack.parentElement) {
-                stack.parentElement.removeChild(stack)
-                if (this.bitrateToastStack === stack) {
-                    this.bitrateToastStack = null
-                }
-            }
-        }, dismissMs)
-    }
-
-    private showBitrateSentMiniToast(mbps: number, source: "overlaySlider" | "preset") {
-        const viaKey = source === "preset" ? "toast.via.preset" : "toast.via.slider"
-        this.showBitrateToast(
-            streamT("toast.bitrate.sent", {
-                mbps: formatStreamBitrateMbpsDisplay(mbps),
-                via: streamT(viaKey),
-            }),
-            "sent",
-        )
-    }
-
-    private showBitrateHostAppliedMiniToast(mbps: number) {
-        this.showBitrateToast(
-            streamT("toast.bitrate.applied", { mbps: formatStreamBitrateMbpsDisplay(mbps) }),
-            "applied",
-        )
-    }
-
-    private showBitrateHostRejectedMiniToast(mbps: number, reason: string) {
-        const shortReason = reason.length > 48 ? `${reason.slice(0, 45)}…` : reason
-        this.showBitrateToast(
-            streamT("toast.bitrate.rejected", {
-                mbps: formatStreamBitrateMbpsDisplay(mbps),
-                reason: shortReason,
-            }),
-            "rejected",
-        )
+        const ratio = bitrate / targetMbps
+        if (ratio >= 0.85) return "good"
+        if (ratio >= 0.6) return "warn"
+        return "bad"
     }
 
     private renderStatsOverlay(statsData: StreamStatsData) {
@@ -3016,6 +3828,12 @@ class ViewerApp implements Component {
         const iceCandidatePair = this.iceCandidatePairType(statsData)
         const connectionStateLabel = iceCandidatePair ? `${icePairState} (${iceCandidatePair})` : icePairState
         const connectionStatusLabel = this.connectionStatusLabel(statsData)
+        const statusTone = this.statsValueTone(this.connectionQualityLevel(statsData))
+        const fpsTone = this.toneForHigherBetter(fps, 35, 50)
+        const latencyTone = this.toneForLowerBetter(latency, 55, 80)
+        const jitterTone = this.toneForLowerBetter(jitter, 8, 12)
+        const lossTone = this.toneForLowerBetter(packetLossPercent, 2, 4)
+        const iceTone = this.toneForIcePairState(icePairState)
         const na = streamT("stats.na")
         const resolution = statsData.videoWidth != null && statsData.videoHeight != null
             ? `${statsData.videoWidth}x${statsData.videoHeight}`
@@ -3024,13 +3842,15 @@ class ViewerApp implements Component {
         const bitrate = this.computeBitrateMbps(statsData)
         const formattedBitrate = this.formatWithUnit(bitrate, "Mbps", 2)
         const rawTargetMbps =
-            this.stream?.getRequestedVideoBitrateMbps() ?? getSettingsForApp(this.getAppId())?.bitrate
+            this.stream?.getSessionBitrateMbps() ?? getSettingsForApp(this.getAppId())?.bitrate
+        const bitrateTone = this.toneForBitrateVsTarget(bitrate, rawTargetMbps)
         const targetBitrateRow =
             rawTargetMbps != null && Number.isFinite(rawTargetMbps)
-                ? `<span class="video-stats-row"><span class="video-stats-label">${streamT("stats.targetBitrate")}</span><span>${formatStreamBitrateMbpsDisplay(
-                      rawTargetMbps,
-                  )}</span></span>`
-                : `<span class="video-stats-row"><span class="video-stats-label">${streamT("stats.targetBitrate")}</span><span>${na}</span></span>`
+                ? `<span class="video-stats-row"><span class="video-stats-label">${streamT("stats.targetBitrate")}</span>${this.coloredStatsValue(
+                      formatStreamBitrateMbpsDisplay(rawTargetMbps),
+                      "neutral",
+                  )}</span>`
+                : `<span class="video-stats-row"><span class="video-stats-label">${streamT("stats.targetBitrate")}</span>${this.coloredStatsValue(na, "neutral")}</span>`
         this.statsMinimizeButton.textContent = this.statsMinimized ? "▢" : "—"
         this.statsTopBar.classList.toggle("video-stats-topbar-mini", this.statsMinimized)
         this.statsDetailsDiv.classList.remove("video-stats-mini", "video-stats-details-visible")
@@ -3038,10 +3858,10 @@ class ViewerApp implements Component {
 
         if (this.statsMinimized) {
             this.statsTitleDiv.innerHTML = `
-                <span class="video-stats-chip"><span class="video-stats-label">${streamT("stats.fps")}</span>${this.formatWithUnit(fps, "fps", 0)}</span>
-                <span class="video-stats-chip"><span class="video-stats-label">${streamT("stats.latency")}</span>${this.formatWithUnit(latency, "ms", 0)}</span>
-                <span class="video-stats-chip"><span class="video-stats-label">${streamT("stats.status")}</span>${connectionStatusLabel}</span>
-                <span class="video-stats-chip"><span class="video-stats-label">${streamT("stats.bitrate")}</span>${formattedBitrate}</span>
+                <span class="video-stats-chip"><span class="video-stats-label">${streamT("stats.fps")}</span>${this.coloredStatsValue(this.formatWithUnit(fps, "fps", 0), fpsTone)}</span>
+                <span class="video-stats-chip"><span class="video-stats-label">${streamT("stats.latency")}</span>${this.coloredStatsValue(this.formatWithUnit(latency, "ms", 0), latencyTone)}</span>
+                <span class="video-stats-chip"><span class="video-stats-label">${streamT("stats.status")}</span>${this.coloredStatsValue(connectionStatusLabel, statusTone)}</span>
+                <span class="video-stats-chip"><span class="video-stats-label">${streamT("stats.bitrate")}</span>${this.coloredStatsValue(formattedBitrate, bitrateTone)}</span>
             `
             this.statsSummaryDiv.hidden = true
             this.statsSummaryDiv.innerHTML = ""
@@ -3051,16 +3871,16 @@ class ViewerApp implements Component {
         this.statsTitleDiv.textContent = streamT("stats.title")
         this.statsSummaryDiv.hidden = false
         this.statsSummaryDiv.innerHTML = `
-            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.connectionState")}</span><span>${connectionStateLabel}</span></span>
-            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.status")}</span><span>${connectionStatusLabel}</span></span>
-            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.fps")}</span><span>${this.formatWithUnit(fps, "fps", 0)}</span></span>
-            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.latency")}</span><span>${this.formatWithUnit(latency, "ms", 0)}</span></span>
-            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.videoCodec")}</span><span>${codec}</span></span>
-            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.resolution")}</span><span>${resolution}</span></span>
-            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.jitter")}</span><span>${this.formatWithUnit(jitter, "ms", 2)}</span></span>
-            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.loss")}</span><span>${packetLossPercent != null ? `${packetLossPercent.toFixed(2)}%` : na}</span></span>
+            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.connectionState")}</span>${this.coloredStatsValue(connectionStateLabel, iceTone)}</span>
+            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.status")}</span>${this.coloredStatsValue(connectionStatusLabel, statusTone)}</span>
+            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.fps")}</span>${this.coloredStatsValue(this.formatWithUnit(fps, "fps", 0), fpsTone)}</span>
+            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.latency")}</span>${this.coloredStatsValue(this.formatWithUnit(latency, "ms", 0), latencyTone)}</span>
+            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.videoCodec")}</span>${this.coloredStatsValue(codec, "neutral")}</span>
+            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.resolution")}</span>${this.coloredStatsValue(resolution, "neutral")}</span>
+            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.jitter")}</span>${this.coloredStatsValue(this.formatWithUnit(jitter, "ms", 2), jitterTone)}</span>
+            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.loss")}</span>${this.coloredStatsValue(packetLossPercent != null ? `${packetLossPercent.toFixed(2)}%` : na, lossTone)}</span>
             ${targetBitrateRow}
-            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.bitrate")}</span><span>${formattedBitrate}</span></span>
+            <span class="video-stats-row"><span class="video-stats-label">${streamT("stats.bitrate")}</span>${this.coloredStatsValue(formattedBitrate, bitrateTone)}</span>
         `
         this.statsDetailsDiv.classList.remove("video-stats-details-visible")
     }
@@ -3374,283 +4194,98 @@ class ConnectionInfoModal implements Modal<void> {
 }
 
 /** Modal that shows the Moonlight streaming settings panel (bitrate, fps, video size, etc.). */
-const SETTINGS_NAV_LABELS = [
-    "Video",
-    "Audio",
-    "Controls",
-    "Other",
-] as const
-class SettingsPanelModal implements Component, Modal<null> {
-    private wrapper = document.createElement("div")
-    private content = document.createElement("div")
-    private settingsComponent: StreamSettingsComponent
-    private app: ViewerApp
-    private panels: HTMLDivElement[]
+class StreamControlsModal implements Component, Modal<null> {
+    private readonly wrapper = document.createElement("div")
+    private resolve: (value: null) => void = () => {}
 
     constructor(app: ViewerApp) {
-        this.app = app
-        this.wrapper.classList.add("modal-settings-panel")
-        const header = document.createElement("div")
-        header.classList.add("modal-settings-panel-header")
+        const settings = getSettingsForApp(app.getAppId())
+        const wrapper = this.wrapper
+        wrapper.className = "modal-settings-panel stream-controls-modal"
+        wrapper.setAttribute("role", "dialog")
+        wrapper.setAttribute("aria-modal", "true")
+        wrapper.setAttribute("aria-labelledby", "ml-settings-title")
+
+        const header = document.createElement("header")
+        header.className = "modal-settings-panel-header"
         const title = document.createElement("h2")
-        title.innerText = "Moonlight Settings"
-        const applyButton = document.createElement("button")
-        applyButton.innerText = "Apply"
-        applyButton.addEventListener("click", () => this.onApply())
-        const closeButton = document.createElement("button")
-        closeButton.innerText = "Close"
-        closeButton.addEventListener("click", () => this.resolve(null))
-        header.appendChild(title)
-        const headerActions = document.createElement("div")
-        headerActions.classList.add("modal-settings-panel-header-actions")
-        headerActions.appendChild(applyButton)
-        headerActions.appendChild(closeButton)
-        header.appendChild(headerActions)
-        this.wrapper.appendChild(header)
+        title.id = "ml-settings-title"
+        title.textContent = streamT("hud.settings")
+        const actions = document.createElement("div")
+        actions.className = "modal-settings-panel-header-actions"
+        const apply = document.createElement("button")
+        apply.type = "submit"
+        apply.className = "modal-settings-apply"
+        apply.textContent = streamT("controls.apply")
+        apply.setAttribute("form", "ml-stream-controls-form")
+        const close = document.createElement("button")
+        close.type = "button"
+        close.textContent = streamT("controls.close")
+        close.addEventListener("click", () => this.resolve(null))
+        actions.append(apply, close)
+        header.append(title, actions)
 
-        // Stream settings UI (per-app)
-        this.settingsComponent = new StreamSettingsComponent(getSettingsForApp(this.app.getAppId()) ?? undefined)
-        let prevBitrateForRealtime: number | undefined
-        this.settingsComponent.addChangeListener(() => {
-            const s = this.settingsComponent.getStreamSettings()
-            setSettingsForApp(this.app.getAppId(), s)
-            setPageStyle(s.pageStyle)
-            this.app.refreshStreamOverlayBitrate()
-            if (prevBitrateForRealtime !== s.bitrate) {
-                prevBitrateForRealtime = s.bitrate
-                this.app.getStream()?.requestVideoBitrateMbps(s.bitrate, "settings")
-            }
-        })
+        const form = document.createElement("form")
+        form.id = "ml-stream-controls-form"
+        form.className = "stream-controls-form"
 
-        // Body: sidebar + content area with 4 panels (Video includes speed test)
-        const body = document.createElement("div")
-        body.classList.add("settings-body")
-        const sidebar = document.createElement("nav")
-        sidebar.classList.add("settings-sidebar")
-
-        this.panels = []
-        for (let i = 0; i < SETTINGS_NAV_LABELS.length; i++) {
-            const panel = document.createElement("div")
-            panel.classList.add("settings-panel")
-            panel.setAttribute("data-panel", String(i))
-            if (i !== 0) panel.classList.add("settings-panel-hidden")
-            this.panels.push(panel)
-
-            const navItem = document.createElement("button")
-            navItem.type = "button"
-            navItem.classList.add("settings-nav-item")
-            if (i === 0) navItem.classList.add("settings-nav-item-video")
-            if (i === 1) navItem.classList.add("settings-nav-item-audio")
-            if (i === 2) navItem.classList.add("settings-nav-item-controls")
-            if (i === 3) navItem.classList.add("settings-nav-item-other")
-            navItem.setAttribute("data-panel", String(i))
-            navItem.innerText = SETTINGS_NAV_LABELS[i]
-            if (i === 0) navItem.classList.add("active")
-            navItem.addEventListener("click", () => this.showPanel(i))
-            sidebar.appendChild(navItem)
+        const section = (name: string) => {
+            const group = document.createElement("fieldset")
+            const heading = document.createElement("legend")
+            heading.textContent = name
+            group.appendChild(heading)
+            form.appendChild(group)
+            return group
+        }
+        const row = (group: HTMLElement, name: string, input: HTMLInputElement | HTMLSelectElement) => {
+            const label = document.createElement("label")
+            const caption = document.createElement("span")
+            caption.textContent = name
+            label.append(caption, input)
+            group.appendChild(label)
+        }
+        const checkbox = (checked: boolean) => {
+            const input = document.createElement("input")
+            input.type = "checkbox"
+            input.checked = checked
+            return input
         }
 
-        this.content.classList.add("modal-settings-panel-content", "settings-content")
+        const controller = section(streamT("controls.controller"))
+        controller.disabled = !window.isSecureContext
+        const invertAB = checkbox(settings.controllerConfig.invertAB)
+        const invertXY = checkbox(settings.controllerConfig.invertXY)
+        row(controller, streamT("controls.invertAB"), invertAB)
+        row(controller, streamT("controls.invertXY"), invertXY)
+        if (controller.disabled) {
+            const note = document.createElement("p")
+            note.textContent = streamT("controls.secureContext")
+            controller.appendChild(note)
+        }
 
-        // Speed test (integrated into Video panel)
-        const speedtestContainer = document.createElement("div")
-        speedtestContainer.classList.add("settings-panel-inner")
-
-        const speedtestTitle = document.createElement("h3")
-        speedtestTitle.classList.add("settings-section-title")
-        speedtestTitle.innerText = "Connection Speed Test"
-        speedtestContainer.appendChild(speedtestTitle)
-
-        const speedtestButton = document.createElement("button")
-        speedtestButton.innerText = "Run Speed Test"
-        speedtestContainer.appendChild(speedtestButton)
-
-        const speedtestResult = document.createElement("div")
-        speedtestResult.innerText = "Speed test not run yet."
-        speedtestResult.classList.add("settings-speedtest-result")
-        speedtestContainer.appendChild(speedtestResult)
-
-        speedtestButton.addEventListener("click", async () => {
-            speedtestButton.disabled = true
-            speedtestResult.innerText = "Running speed test… This may take some time."
-
-            try {
-                // Clear old resource timings so getEntriesByName() can find speed-test entries (avoids transferSize undefined)
-                if (typeof performance !== "undefined" && performance.clearResourceTimings) {
-                    performance.clearResourceTimings()
+        form.addEventListener("submit", (event) => {
+            event.preventDefault()
+            const current = getSettingsForApp(app.getAppId())
+            if (!controller.disabled) {
+                current.controllerConfig = {
+                    ...current.controllerConfig,
+                    invertAB: invertAB.checked,
+                    invertXY: invertXY.checked,
                 }
-                const module = await import("@cloudflare/speedtest")
-                const SpeedTestCtor = (module as any).default ?? module
-                // Omit packetLoss step to avoid CORS: turn-creds only allows speed.cloudflare.com
-                const measurementsNoPacketLoss = [
-                    { type: "latency", numPackets: 1 },
-                    { type: "download", bytes: 1e5, count: 1, bypassMinDuration: true },
-                    { type: "latency", numPackets: 20 },
-                    { type: "download", bytes: 1e5, count: 9 },
-                    { type: "download", bytes: 1e6, count: 8 },
-                    { type: "upload", bytes: 1e5, count: 8 },
-                    { type: "upload", bytes: 1e6, count: 6 },
-                    { type: "download", bytes: 1e7, count: 6 },
-                    { type: "upload", bytes: 1e7, count: 4 },
-                    { type: "download", bytes: 2.5e7, count: 4 },
-                    { type: "upload", bytes: 2.5e7, count: 4 },
-                    { type: "download", bytes: 1e8, count: 3 },
-                    { type: "upload", bytes: 5e7, count: 3 },
-                    { type: "download", bytes: 2.5e8, count: 2 },
-                ]
-                const test = new (SpeedTestCtor as any)({ autoStart: false, measurements: measurementsNoPacketLoss })
-
-                ;(test as any).onFinish = (results: any) => {
-                    try {
-                        const down = results.getDownloadBandwidth && results.getDownloadBandwidth()
-                        const up = results.getUploadBandwidth && results.getUploadBandwidth()
-                        const latency = results.getUnloadedLatency && results.getUnloadedLatency()
-
-                        const lines: string[] = []
-                        if (down != null) {
-                            lines.push(`Download: ${(down / 1e6).toFixed(2)} Mbps`)
-                        }
-                        if (up != null) {
-                            lines.push(`Upload: ${(up / 1e6).toFixed(2)} Mbps`)
-                        }
-                        if (latency != null) {
-                            lines.push(`Latency: ${latency.toFixed(1)} ms`)
-                        }
-
-                        // Calculate a recommended Moonlight bitrate and video preset from download+latency.
-                        if (down != null) {
-                            const downloadMbps = down / 1e6
-                            let usable = downloadMbps * 0.35
-
-                            if (latency != null && latency > 80) {
-                                usable *= 0.7
-                            }
-
-                            // Clamp to [10, 70] Mbps and snap to nearest 10 Mbps tier
-                            usable = Math.max(10, Math.min(usable, 70))
-                            const tierMbps = Math.round(usable / 10) * 10
-                            let presetText: string
-
-                            if (tierMbps < 20) {
-                                presetText = "1280 x 720 | HD | 60 FPS"
-                            } else if (tierMbps < 40) {
-                                presetText = "1920 x 1080 | FHD | 30 FPS"
-                            } else {
-                                presetText = "1920 x 1080 | FHD | 60 FPS"
-                            }
-
-                            lines.push(`Recommended video: ${presetText} | ${tierMbps.toFixed(0)} Mbps`)
-                            ;(window as any).mlLastSpeedtestTierMbps = tierMbps
-                        }
-
-                        if (lines.length === 0) {
-                            lines.push("Speed test finished, but no metrics were available.")
-                        }
-
-                        speedtestResult.innerText = lines.join("\n")
-                    } catch (e) {
-                        speedtestResult.innerText = "Speed test finished, but results could not be read."
-                    } finally {
-                        speedtestButton.disabled = false
-                    }
-                }
-
-                ;(test as any).onError = (error: any) => {
-                    const message = typeof error === "string"
-                        ? error
-                        : (error && error.message) || "Unknown error"
-                    const isTransferSize = /transferSize/i.test(String(message))
-                    const hint = isTransferSize
-                        ? " Try refreshing the page and run the test again, or run a full test at speed.cloudflare.com."
-                        : ""
-                    speedtestResult.innerText = "Speed test failed: " + message + hint
-                    speedtestButton.disabled = false
-                }
-
-                ;(test as any).play()
-            } catch (e: any) {
-                speedtestResult.innerText = "Failed to start speed test: " + (e?.message ?? String(e))
-                speedtestButton.disabled = false
             }
+            setSettingsForApp(app.getAppId(), current)
+            app.applyControlSettings({
+                controllerConfig: current.controllerConfig,
+            })
+            this.resolve(null)
         })
-
-        // Panel 0: Video (speed test + video settings)
-        const sectionDivs = this.settingsComponent.divElement.querySelectorAll<HTMLDivElement>(".settings-section")
-        this.panels[0].appendChild(speedtestContainer)
-        this.panels[0].appendChild(sectionDivs[1])
-
-        // Panels 1–3: audio, controls (mouse+controller), other
-        this.panels[1].appendChild(sectionDivs[2])
-        this.panels[2].appendChild(sectionDivs[3])
-        this.panels[2].appendChild(sectionDivs[4])
-        this.panels[3].appendChild(sectionDivs[5])
-
-        // Per-app settings export/import (dist)
-        const fileSection = document.createElement("div")
-        fileSection.classList.add("settings-panel-inner")
-        const fileTitle = document.createElement("h3")
-        fileTitle.classList.add("settings-section-title")
-        fileTitle.innerText = "Per-app settings file"
-        fileSection.appendChild(fileTitle)
-        const exportBtn = document.createElement("button")
-        exportBtn.innerText = "Export app_settings.json"
-        exportBtn.style.marginRight = "0.5rem"
-        exportBtn.addEventListener("click", () => exportAppSettingsToFile())
-        fileSection.appendChild(exportBtn)
-        const importBtn = document.createElement("button")
-        importBtn.innerText = "Import from file"
-        const importInput = document.createElement("input")
-        importInput.type = "file"
-        importInput.accept = "application/json,.json"
-        importInput.style.display = "none"
-        importInput.addEventListener("change", () => {
-            const file = importInput.files?.[0]
-            if (file) {
-                const reader = new FileReader()
-                reader.onload = () => {
-                    const text = reader.result as string
-                    if (text) importAppSettingsFromJson(text)
-                    importInput.value = ""
-                }
-                reader.readAsText(file)
-            }
-        })
-        importBtn.addEventListener("click", () => importInput.click())
-        fileSection.appendChild(importBtn)
-        fileSection.appendChild(importInput)
-        this.panels[3].appendChild(fileSection)
-
-        for (let i = 0; i < SETTINGS_NAV_LABELS.length; i++)
-            this.content.appendChild(this.panels[i])
-        body.appendChild(sidebar)
-        body.appendChild(this.content)
-        this.wrapper.appendChild(body)
-
-        // Event target must stay in DOM (hidden) for component events
-        this.settingsComponent.divElement.classList.add("settings-event-target")
-        this.settingsComponent.divElement.setAttribute("aria-hidden", "true")
-        this.wrapper.appendChild(this.settingsComponent.divElement)
-    }
-
-    private showPanel(index: number) {
-        this.panels.forEach((panel, i) => {
-            panel.classList.toggle("settings-panel-hidden", i !== index)
-        })
-        this.wrapper.querySelectorAll<HTMLButtonElement>(".settings-nav-item").forEach((item, i) => {
-            item.classList.toggle("active", i === index)
+        wrapper.append(header, form)
+        wrapper.addEventListener("keydown", (event) => {
+            if (event.key !== "Escape") return
+            event.stopPropagation()
+            this.resolve(null)
         })
     }
-
-    private async onApply(): Promise<void> {
-        const settings = this.settingsComponent.getStreamSettings()
-        setSettingsForApp(this.app.getAppId(), settings)
-        setPageStyle(settings.pageStyle)
-        this.app.refreshStreamOverlayBitrate()
-        this.resolve(null)
-        await this.app.restartStreamWithNewSettings(settings)
-    }
-
-    private resolve: (value: null) => void = () => {}
 
     mount(parent: Element): void {
         parent.appendChild(this.wrapper)
@@ -3663,11 +4298,11 @@ class SettingsPanelModal implements Component, Modal<null> {
     onFinish(signal: AbortSignal): Promise<null> {
         return new Promise<null>((resolve) => {
             this.resolve = resolve
-            signal.addEventListener("abort", () => resolve(null))
+            signal.addEventListener("abort", () => resolve(null), { once: true })
+            this.wrapper.querySelector("select")?.focus()
         })
     }
 }
-
 /** Inline SVG icon: cursor hidden (circle + slash) */
 function getIconHideCursor(): SVGSVGElement {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg")
@@ -3793,6 +4428,7 @@ class ViewerSidebar implements Component, Sidebar {
                 this.app.getVirtualControllerOverlay().releaseAllTouchInteraction(
                     visible ? "screenKeyboard:show" : "screenKeyboard:hide"
                 )
+                this.app.syncMobileFabActiveState()
             },
         })
 
@@ -3822,13 +4458,7 @@ class ViewerSidebar implements Component, Sidebar {
         document.body.appendChild(this.uploadDoneAnnouncementButton)
 
         const openSettings = () => {
-            setSidebarExtended(false)
-            const sidebarRoot = getSidebarRoot()
-            sidebarRoot?.classList.add("sidebar-settings-hidden")
-            ;(showModal(new SettingsPanelModal(this.app)) as any)
-                .finally(() => {
-                    sidebarRoot?.classList.remove("sidebar-settings-hidden")
-                })
+            this.app.requestStreamControls()
         }
 
         // ---- Mode selection view (tier 1) ----
@@ -3906,6 +4536,10 @@ class ViewerSidebar implements Component, Sidebar {
 
         const settingsButtonPhone = document.createElement("button")
         settingsButtonPhone.classList.add("sidebar-btn-with-icon")
+        settingsButtonPhone.type = "button"
+        settingsButtonPhone.style.display = "none"
+        settingsButtonPhone.setAttribute("aria-hidden", "true")
+        settingsButtonPhone.tabIndex = -1
         const settingsIconPhone = document.createElement("img")
         settingsIconPhone.src = "resources/settings-gear.svg"
         settingsIconPhone.alt = ""
@@ -4004,6 +4638,10 @@ class ViewerSidebar implements Component, Sidebar {
 
         const settingsButtonPc = document.createElement("button")
         settingsButtonPc.classList.add("sidebar-btn-with-icon")
+        settingsButtonPc.type = "button"
+        settingsButtonPc.style.display = "none"
+        settingsButtonPc.setAttribute("aria-hidden", "true")
+        settingsButtonPc.tabIndex = -1
         const settingsIconPc = document.createElement("img")
         settingsIconPc.src = "resources/settings-gear.svg"
         settingsIconPc.alt = ""
@@ -4232,6 +4870,13 @@ class ViewerSidebar implements Component, Sidebar {
         const config = this.app.getInputConfig()
         config.touchMode = this.touchMode.getValue() as any
         this.app.setInputConfig(config)
+    }
+
+    /** Keep sidebar selects in sync when input modes change outside the sidebar (e.g. phone FAB). */
+    syncInputModeSelects() {
+        const config = this.app.getInputConfig()
+        this.touchMode.setValue(config.touchMode, { silent: true, force: true })
+        this.mouseMode.setValue(config.mouseMode, { silent: true, force: true })
     }
 
     extended(): void {

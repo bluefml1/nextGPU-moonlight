@@ -3,6 +3,7 @@ import { showErrorPopup } from "./component/error.js";
 import { showMessage, showModal } from "./component/modal/index.js";
 import { ApiUserPasswordPrompt } from "./component/modal/login.js";
 import { buildUrl } from "./config_.js";
+import { redirectToThankYou } from "./session_cancel_watcher.js";
 
 // IMPORTANT: this should be a bit bigger than the moonlight-common reqwest backend timeout if some hosts are offline!
 const API_TIMEOUT = 12000
@@ -85,6 +86,8 @@ export type ApiFetchInit = {
     json?: any,
     query?: any,
     noTimeout?: boolean,
+    keepalive?: boolean,
+    accept?: string,
 }
 
 export function isDetailedHost(host: UndetailedHost | DetailedHost): host is DetailedHost {
@@ -109,6 +112,10 @@ function buildRequest(api: Api, endpoint: string, method: string, init?: ApiFetc
     const headers: any = {
     };
 
+    if (init?.accept) {
+        headers["Accept"] = init.accept
+    }
+
     if (api.bearer) {
         headers["Authorization"] = `Bearer ${api.bearer}`;
     }
@@ -121,7 +128,8 @@ function buildRequest(api: Api, endpoint: string, method: string, init?: ApiFetc
         method: method,
         headers,
         body: init?.json && JSON.stringify(init.json),
-        credentials: "include"
+        credentials: "include",
+        keepalive: init?.keepalive
     }
 
     return [url, request]
@@ -380,9 +388,12 @@ export async function apiGetAppImage(api: Api, query: GetAppImageQuery): Promise
 }
 
 export async function apiHostCancel(api: Api, request: PostCancelRequest): Promise<PostCancelResponse> {
-    const response = await fetchApi(api, "/host/cancel", POST, {
-        json: request
+    const response = fetchApi(api, "/host/cancel", POST, {
+        json: request,
+        keepalive: true,
+        accept: "application/json"
     })
 
-    return response as PostCancelResponse
+    redirectToThankYou()
+    return response
 }

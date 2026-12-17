@@ -111,6 +111,39 @@ export function hasAnyCodec(codecs: VideoCodecSupport): boolean {
     return false
 }
 
+function codecUsable(flag: VideoCodecSupportFlag | undefined): boolean {
+    return flag === true || flag === "maybe"
+}
+
+/**
+ * Offer one codec family. Moonlight tries AV1 before H.265 before H.264, so lower
+ * choices must be omitted or the host will skip a usable H.265 decoder.
+ * Order: any supported H.265 profile, then AV1 Main 8, then H.264.
+ */
+export function selectCodecFallback(supported: VideoCodecSupport): VideoCodecSupport {
+    const chosen = emptyVideoCodecs()
+    const h265Keys = ["H265", "H265_MAIN10", "H265_REXT8_444", "H265_REXT10_444"] as const
+    if (h265Keys.some((key) => codecUsable(supported[key]))) {
+        for (const key of h265Keys) {
+            if (codecUsable(supported[key])) {
+                chosen[key] = supported[key]
+            }
+        }
+        return chosen
+    }
+
+    if (codecUsable(supported.AV1_MAIN8)) {
+        chosen.AV1_MAIN8 = supported.AV1_MAIN8
+        return chosen
+    }
+
+    chosen.H264 = true
+    if (codecUsable(supported.H264_HIGH8_444)) {
+        chosen.H264_HIGH8_444 = supported.H264_HIGH8_444
+    }
+    return chosen
+}
+
 export function createSupportedVideoFormatsBits(support: VideoCodecSupport): number {
     let mask = 0
 

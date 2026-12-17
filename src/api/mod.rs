@@ -35,7 +35,9 @@ use common::api_bindings::{
 
 pub mod admin;
 pub mod auth;
+pub mod cancel_session;
 pub mod machine_info;
+pub mod start_session;
 pub mod stream;
 
 pub mod response_streaming;
@@ -340,6 +342,7 @@ pub fn api_service() -> impl HttpServiceFactory {
         .service(services![
             // -- Stream
             stream::start_host,
+            stream::host_events,
             stream::cancel_host,
             stream::upload_host_file,
             stream::sync_host_clipboard,

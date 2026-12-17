@@ -2,13 +2,16 @@ use std::{
     env,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use actix_web::{
-    Error, HttpRequest, HttpResponse, get, post, rt as actix_rt,
-    web::{Data, Json, Payload},
+    Error, HttpRequest, HttpResponse, get, http::header, post, rt as actix_rt,
+    web::{Data, Json, Payload, Query},
 };
 use actix_ws::{Closed, Message, Session};
 use common::{
@@ -21,19 +24,43 @@ use common::{
 };
 use futures::StreamExt;
 use log::{debug, error, info, warn};
+use serde::Deserialize;
 use tokio::{
     fs::{self, File},
     io::AsyncWriteExt,
     process::Command,
     spawn,
-    time::sleep,
+    sync::{broadcast, watch},
+    time::{interval, sleep, timeout},
 };
 use tracing::{Level, instrument, span};
 
-use crate::app::{
-    App, AppError,
-    host::{AppId, HostId},
-    user::AuthenticatedUser,
+/// How long one stream start waits for session prep; the prep itself keeps running past this.
+const SESSION_PREP_WAIT: Duration = Duration::from_secs(15);
+
+/// Progress cadence during a rental user reset; well below the browser's 16 s prep stall limit.
+const PREP_PROGRESS_INTERVAL: Duration = Duration::from_secs(4);
+
+/// Mapped to the "clean" startup step in `web/stream/index.ts`.
+const RENTAL_RESET_PROGRESS_MESSAGE: &str = "Cleaning nextGPU session...";
+
+/// Well below Cloudflare's 100 s idle limit for proxied WebSockets.
+const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Below the browser's 8 s no-progress limit for the step before "Launching streamer".
+const PREVIOUS_STREAMER_STOP_WAIT: Duration = Duration::from_secs(5);
+
+use crate::{
+    api::{
+        cancel_session,
+        start_session::{self, PrepStatus, PrepWait},
+    },
+    app::{
+        App, AppError,
+        host::{AppId, HostId},
+        user::AuthenticatedUser,
+    },
+    stream_sessions::StreamSessionGuard,
 };
 
 #[get("/host/stream")]
@@ -81,6 +108,7 @@ pub async fn start_host(
             app_id,
             video_frame_queue_size,
             audio_sample_queue_size,
+            client_mic_enabled,
         } = message
         else {
             let _ = session.close(None).await;
@@ -91,6 +119,16 @@ pub async fn start_host(
 
         let host_id = HostId(host_id);
         let app_id = AppId(app_id);
+
+        let stream_session_id = web_app
+            .stream_sessions()
+            .register(host_id, session.clone())
+            .await;
+        let _stream_session_guard = StreamSessionGuard::new(
+            web_app.stream_sessions().clone(),
+            host_id,
+            stream_session_id,
+        );
 
         // -- Collect host data
         let mut host = match user.host(host_id).await {
@@ -201,15 +239,66 @@ pub async fn start_host(
         )
         .await;
 
+        // startSession.ps1 recreates the Windows user, so it must never run while the renter's
+        // session is live (in-page restart for a bitrate change, page refresh).
+        let host_session_live = web_app.stream_sessions().host_session_live(host_id).await;
+        if host_session_live {
+            info!("[StartSession]: host {host_id:?} session live, skipping prep");
+        } else if let Some(script_path) =
+            start_session::resolve_start_session_script(web_app.config())
+        {
+            let _ = send_ws_message(
+                &mut session,
+                StreamServerMessage::DebugLog {
+                    message: "Preparing nextGPU session...".to_string(),
+                    ty: None,
+                },
+            )
+            .await;
+
+            let prep_error = match start_session::ensure_prep(
+                host_id,
+                script_path,
+                web_app.domain_txt_path().cloned(),
+            ) {
+                PrepWait::Ready => None,
+                PrepWait::Pending(receiver) => wait_for_prep(host_id, receiver, &mut session).await,
+            };
+
+            if let Some(message) = prep_error {
+                let _ = send_ws_message(
+                    &mut session,
+                    StreamServerMessage::DebugLog {
+                        message,
+                        ty: Some(LogMessageType::FatalDescription),
+                    },
+                )
+                .await;
+                let _ = session.close(None).await;
+                return;
+            }
+        }
+
+        // Only one Sunshine session per host: stop an older streamer (restart, stale tab) first.
+        // Its WebSocket may already be gone, so this goes through the streamer registry.
+        web_app
+            .stream_sessions()
+            .stop_streamers(host_id, PREVIOUS_STREAMER_STOP_WAIT)
+            .await;
+
         // -- Starting stage: launch streamer
-        let _ = send_ws_message(
+        if let Err(Closed) = send_ws_message(
             &mut session,
             StreamServerMessage::DebugLog {
                 message: "Launching streamer".to_string(),
                 ty: None,
             },
         )
-        .await;
+        .await
+        {
+            info!("[Stream]: client left before the streamer was launched");
+            return;
+        }
 
         // Spawn child
         let (mut child, stdin, stdout) = match Command::new(&web_app.config().streamer_path)
@@ -271,22 +360,58 @@ pub async fn start_host(
         >(span, stdin, stdout, child.stderr.take())
         .await;
 
+        let streamer_registry = web_app.stream_sessions().clone();
+        let (streamer_id, streamer_epoch) = streamer_registry
+            .register_streamer(host_id, ipc_sender.clone())
+            .await;
+
+        // Set once the streamer reports ConnectionComplete. From then on the WebRTC peer state
+        // decides when the streamer stops (it terminates itself 10 s after the peer is lost),
+        // so a WebSocket closed by a proxy must not kill a running stream.
+        let stream_started = Arc::new(AtomicBool::new(false));
+
+        // Proxies in front of the server (Cloudflare) close WebSockets that carry no traffic,
+        // and after WebRTC is up nothing else is sent on this socket.
+        let keepalive = spawn({
+            let mut session = session.clone();
+            async move {
+                let mut tick = interval(WS_KEEPALIVE_INTERVAL);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    if session.ping(b"").await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
         // Redirect ipc message into ws
         spawn({
             let mut ipc_sender = ipc_sender.clone();
+            let stream_started = stream_started.clone();
             async move {
                 let mut warned_closed = false;
                 while let Some(message) = ipc_receiver.recv().await {
                     match message {
                         StreamerIpcMessage::WebSocket(message) => {
+                            if matches!(message, StreamServerMessage::ConnectionComplete { .. }) {
+                                stream_started.store(true, Ordering::Release);
+                            }
                             if let Err(Closed) = send_ws_message(&mut session, message).await
                                 && !warned_closed
                             {
-                                warn!(
-                                    "[Ipc]: Tried to send a ws message (text) but the socket is already closed"
-                                );
-                                ipc_sender.send(ServerIpcMessage::Stop).await;
                                 warned_closed = true;
+                                if stream_started.load(Ordering::Acquire) {
+                                    warn!(
+                                        "[Ipc]: Tried to send a ws message (text) but the socket is already closed, keeping the running stream"
+                                    );
+                                } else {
+                                    warn!(
+                                        "[Ipc]: Tried to send a ws message (text) but the socket is already closed"
+                                    );
+                                    ipc_sender.send(ServerIpcMessage::Stop).await;
+                                }
                             }
                         }
                         StreamerIpcMessage::WebSocketTransport(data) => {
@@ -307,6 +432,9 @@ pub async fn start_host(
                     }
                 }
                 info!("[Ipc]: ipc receiver is closed");
+                streamer_registry
+                    .unregister_streamer(host_id, streamer_id, streamer_epoch)
+                    .await;
 
                 // Wait for the child to shutdown
                 sleep(Duration::from_secs(10)).await;
@@ -339,6 +467,7 @@ pub async fn start_host(
                 app_id: app_id.0,
                 video_frame_queue_size,
                 audio_sample_queue_size,
+                client_mic_enabled,
             })
             .await;
 
@@ -358,12 +487,87 @@ pub async fn start_host(
                         .send(ServerIpcMessage::WebSocketTransport(binary))
                         .await;
                 }
+                Message::Close(reason) => {
+                    info!("[Stream]: client closed the web socket: {reason:?}");
+                    break;
+                }
                 _ => {}
             }
+        }
+        keepalive.abort();
+
+        if stream_started.load(Ordering::Acquire) {
+            info!(
+                "[Stream]: web socket ended after the stream started, leaving the streamer to the WebRTC peer state"
+            );
+        } else {
+            // Abandoned startup attempt: stop the streamer now. It may be blocked in the host app
+            // launch and would otherwise only notice on its next failed ws send.
+            info!("[Stream]: web socket ended during startup, stopping streamer");
+            ipc_sender.send(ServerIpcMessage::Stop).await;
         }
     });
 
     Ok(response)
+}
+
+/// Follow a session prep run and report progress to the browser.
+///
+/// While the RentalUserReset task runs, a progress line goes out every few seconds so the
+/// browser's prep stall timer and Cloudflare's idle limit don't end the attempt.
+/// Returns the fatal message to show, or `None` when the host is ready.
+async fn wait_for_prep(
+    host_id: HostId,
+    mut receiver: watch::Receiver<PrepStatus>,
+    session: &mut Session,
+) -> Option<String> {
+    let started = Instant::now();
+    loop {
+        let status = receiver.borrow_and_update().clone();
+        match status {
+            PrepStatus::Done(Ok(())) => return None,
+            PrepStatus::Done(Err(err)) => {
+                warn!("[StartSession]: prep failed for host {host_id:?}: {err}");
+                return Some(format!("Session prep failed: {err}"));
+            }
+            PrepStatus::Running => {
+                if started.elapsed() >= SESSION_PREP_WAIT {
+                    warn!(
+                        "[StartSession]: prep for host {host_id:?} still running after {SESSION_PREP_WAIT:?}, it keeps running for the next attempt"
+                    );
+                    return Some("Session prep timed out".to_string());
+                }
+            }
+            PrepStatus::Cleaning { since } => {
+                // The prep task enforces RENTAL_RESET_WAIT itself; the margin covers its final startSession run.
+                if since.elapsed() >= start_session::RENTAL_RESET_WAIT + SESSION_PREP_WAIT {
+                    warn!("[StartSession]: rental user reset for host {host_id:?} did not report back");
+                    return Some("Session prep timed out".to_string());
+                }
+                let sent = send_ws_message(
+                    session,
+                    StreamServerMessage::DebugLog {
+                        message: RENTAL_RESET_PROGRESS_MESSAGE.to_string(),
+                        ty: None,
+                    },
+                )
+                .await;
+                if sent.is_err() {
+                    info!("[StartSession]: web socket closed during rental user reset for host {host_id:?}, reset keeps running");
+                    return Some("Session prep interrupted".to_string());
+                }
+            }
+        }
+
+        let sender_gone = matches!(
+            timeout(PREP_PROGRESS_INTERVAL, receiver.changed()).await,
+            Ok(Err(_))
+        );
+        if sender_gone && !matches!(*receiver.borrow(), PrepStatus::Done(_)) {
+            start_session::abandon_prep(host_id);
+            return Some("Session prep failed: session prep stopped unexpectedly".to_string());
+        }
+    }
 }
 
 async fn send_ws_message(sender: &mut Session, message: StreamServerMessage) -> Result<(), Closed> {
@@ -374,18 +578,185 @@ async fn send_ws_message(sender: &mut Session, message: StreamServerMessage) -> 
     sender.text(json).await
 }
 
+#[derive(Deserialize)]
+pub struct HostEventsQuery {
+    host_id: Option<u32>,
+    since: Option<u64>,
+}
+
+/// Priority event WebSocket so every open Moonlight tab redirects immediately on `POST /host/cancel`,
+/// regardless of whether a stream is active, loading, on the profile gate, errored, or idle.
+#[get("/host/events")]
+pub async fn host_events(
+    web_app: Data<App>,
+    _user: AuthenticatedUser,
+    query: Query<HostEventsQuery>,
+    request: HttpRequest,
+    payload: Payload,
+) -> Result<HttpResponse, Error> {
+    let (response, mut session, mut stream) = actix_ws::handle(&request, payload)?;
+    let filter_host_id = query.host_id.map(HostId);
+    let since = query.since;
+    let registry = web_app.stream_sessions().clone();
+
+    actix_rt::spawn(async move {
+        // Subscribe BEFORE inspecting current sequence/in-flight state so no cancel can slip through.
+        let mut cancel_rx = registry.subscribe_cancellations();
+        let current_seq = registry.current_cancel_seq(filter_host_id).await;
+        let cancelling = registry.is_cancelling(filter_host_id).await;
+
+        if cancelling || since.is_some_and(|prev| current_seq > prev) {
+            let msg = serde_json::json!({
+                "type": "sessionCancelled",
+                "host_id": filter_host_id.map(|id| id.0),
+                "seq": current_seq,
+            });
+            let _ = session.text(msg.to_string()).await;
+            let _ = session.close(None).await;
+            return;
+        }
+
+        let ready = serde_json::json!({
+            "type": "ready",
+            "seq": current_seq,
+        });
+        if session.text(ready.to_string()).await.is_err() {
+            return;
+        }
+
+        let mut last_seq = current_seq;
+        let mut keepalive = interval(WS_KEEPALIVE_INTERVAL);
+        keepalive.tick().await;
+
+        loop {
+            tokio::select! {
+                recv = cancel_rx.recv() => {
+                    match recv {
+                        Ok((seq, cancelled_host_id)) => {
+                            if filter_host_id.is_none() || filter_host_id == Some(cancelled_host_id) {
+                                let msg = serde_json::json!({
+                                    "type": "sessionCancelled",
+                                    "host_id": cancelled_host_id.0,
+                                    "seq": seq,
+                                });
+                                let _ = session.text(msg.to_string()).await;
+                                let _ = session.close(None).await;
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let latest_seq = registry.current_cancel_seq(filter_host_id).await;
+                            if latest_seq > last_seq {
+                                let msg = serde_json::json!({
+                                    "type": "sessionCancelled",
+                                    "host_id": filter_host_id.map(|id| id.0),
+                                    "seq": latest_seq,
+                                });
+                                let _ = session.text(msg.to_string()).await;
+                                let _ = session.close(None).await;
+                                break;
+                            }
+                            last_seq = latest_seq;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = keepalive.tick() => {
+                    if session.ping(b"").await.is_err() {
+                        break;
+                    }
+                }
+                incoming = stream.recv() => {
+                    match incoming {
+                        Some(Ok(Message::Ping(bytes))) => {
+                            if session.pong(&bytes).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Pong(_))) => {}
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(response)
+}
+
+/// Ends the host app session and runs `cancelSession.ps1` to wipe the rental user.
+/// Sunshine `endSession.ps1` may also run on disconnect from `cancel_app()`.
+/// Only invoked by an explicit client `POST /host/cancel` — never from `startSession` or stream teardown.
 #[post("/host/cancel")]
 pub async fn cancel_host(
+    req: HttpRequest,
+    web_app: Data<App>,
     mut user: AuthenticatedUser,
     Json(request): Json<PostCancelRequest>,
-) -> Result<Json<PostCancelResponse>, AppError> {
+) -> Result<HttpResponse, AppError> {
     let host_id = HostId(request.host_id);
-
+    // Check access before acknowledging or scheduling cancellation.
     let mut host = user.host(host_id).await?;
+    let wants_json = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|accept| accept.to_str().ok())
+        .is_some_and(|accept| accept.trim().eq_ignore_ascii_case("application/json"));
+    let location = format!(
+        "{}/thank-you.html",
+        web_app.config().web_server.url_path_prefix.trim_end_matches('/')
+    );
 
-    host.cancel_app(&mut user).await?;
+    // Priority: notify every connected tab immediately before any blocking teardown begins.
+    let registry = web_app.stream_sessions();
+    let cancel_guard = registry.begin_host_cancel(host_id).await;
+    registry.reset_host(host_id).await;
+    start_session::forget_prep(host_id);
+    web_app.cancel_stream_sessions(host_id).await;
 
-    Ok(Json(PostCancelResponse { success: true }))
+    let cancel = async move {
+        let _cancel_guard = cancel_guard;
+
+        web_app
+            .stream_sessions()
+            .stop_streamers(host_id, PREVIOUS_STREAMER_STOP_WAIT)
+            .await;
+
+        if let Err(err) = host.cancel_app(&mut user).await {
+            warn!("[CancelSession]: cancel_app failed (continuing with cancelSession.ps1): {err}");
+        }
+
+        let Some(script_path) = cancel_session::resolve_cancel_session_script(web_app.config()) else {
+            warn!("[CancelSession]: cancelSession.ps1 not configured");
+            return false;
+        };
+
+        match cancel_session::run_cancel_session(
+            &script_path,
+            web_app.domain_txt_path().map(|path| path.as_path()),
+        )
+        .await
+        {
+            Ok(()) => true,
+            Err(err) => {
+                warn!("[CancelSession]: {err}");
+                false
+            }
+        }
+    };
+
+    if wants_json {
+        return Ok(HttpResponse::Ok().json(PostCancelResponse {
+            success: cancel.await,
+        }));
+    }
+
+    actix_rt::spawn(cancel);
+    Ok(HttpResponse::SeeOther()
+        .insert_header((header::LOCATION, location))
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .finish())
 }
 
 fn host_user_profile() -> PathBuf {

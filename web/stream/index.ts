@@ -1,4 +1,5 @@
 import { Api } from "../api.js"
+import { buildHostCursorFrame, HostCursorFrame, isHostCursorHidden } from "../host_cursor_frame.js"
 import { App, ConnectionStatus, GeneralClientMessage, GeneralServerMessage, StreamCapabilities, StreamClientMessage, StreamServerMessage, TransportChannelId } from "../api_bindings.js"
 import { showErrorPopup } from "../component/error.js"
 import { localizeStreamLogMessage, streamDebugLine, streamT } from "../stream_locale.js"
@@ -14,18 +15,16 @@ import { StreamStats } from "./stats.js"
 import { Transport, TransportShutdown } from "./transport/index.js"
 import { WebSocketTransport } from "./transport/web_socket.js"
 import { WebRTCIceMode, WebRTCTransport } from "./transport/webrtc.js"
-import { allVideoCodecs, andVideoCodecs, createSupportedVideoFormatsBits, emptyVideoCodecs, getSelectedVideoCodec, hasAnyCodec, VideoCodecSupport } from "./video.js"
+import { allVideoCodecs, andVideoCodecs, createSupportedVideoFormatsBits, emptyVideoCodecs, getSelectedVideoCodec, hasAnyCodec, selectCodecFallback, VideoCodecSupport } from "./video.js"
+import { FIRST_VIDEO_FRAME_EVENT } from "./video/first_frame.js"
 import { VideoRenderer } from "./video/index.js"
 import { buildVideoPipeline, VideoPipelineOptions } from "./video/pipeline.js"
+import { VideoElementRenderer } from "./video/video_element.js"
 
 export type ExecutionEnvironment = {
     main: boolean
     worker: boolean
 }
-
-export type VideoBitrateChangeSource = "slider" | "preset" | "settings" | "overlaySlider"
-
-const MOONLIGHT_BITRATE_LOG_PREFIX = "[Moonlight][Bitrate]"
 
 export type InfoEvent = CustomEvent<
     { type: "app", app: App } |
@@ -34,14 +33,39 @@ export type InfoEvent = CustomEvent<
     { type: "connectionStatus", status: ConnectionStatus } |
     { type: "addDebugLine", line: string, additional?: LogMessageInfo } |
     { type: "hostCursorHidden", hidden: boolean } |
+    { type: "hostCursorShape", frame: HostCursorFrame | null } |
     { type: "fileTransferProgress", percent: number, loaded?: number, total?: number, source?: "file" | "clipboard" } |
     { type: "fileTransferProgressEnd", source?: "file" | "clipboard" } |
-    { type: "bitrateRequestApplied", mbps: number, source: VideoBitrateChangeSource } |
-    { type: "bitrateHostApplied", mbps: number, kbps: number, source?: VideoBitrateChangeSource } |
-    { type: "bitrateHostRejected", mbps: number, kbps: number, reason: string, source?: VideoBitrateChangeSource } |
-    { type: "generalChannelReady" }
+    { type: "generalChannelReady" } |
+    { type: "startupProgress", percent: number, step: StartupStep } |
+    { type: "firstVideoFrame" } |
+    { type: "transportClosed", reason: string } |
+    { type: "sessionCancelled" }
 >
 export type InfoEventListener = (event: InfoEvent) => void
+
+/** What the stream is currently waiting for during startup. */
+export type StartupStep =
+    "connect" |
+    "appCheck" |
+    "prep" |
+    "clean" |
+    "launchStreamer" |
+    "negotiate" |
+    "startStream" |
+    "hostLaunch" |
+    "stages" |
+    "decoders" |
+    "firstFrame"
+
+export type StartupTransport = "direct" | "relay" | "websocket"
+
+export type StreamStartOptions = {
+    /** Skip transports that failed on the previous attempt. */
+    transportHint?: StartupTransport
+}
+
+const MOONLIGHT_STAGE_PERCENT_CAP = 83
 
 export function getStreamerSize(settings: Settings, viewerScreenSize: [number, number]): [number, number] {
     let width, height
@@ -77,14 +101,19 @@ function getVideoCodecHint(settings: Settings): VideoCodecSupport {
         videoCodecHint.H265_MAIN10 = true
         videoCodecHint.H265_REXT8_444 = true
         videoCodecHint.H265_REXT10_444 = true
+        videoCodecHint.AV1_MAIN8 = true
+        videoCodecHint.H264 = true
     } else if (settings.videoCodec == "av1") {
-        videoCodecHint.AV1 = true
         videoCodecHint.AV1_MAIN8 = true
         videoCodecHint.AV1_MAIN10 = true
-        videoCodecHint.AV1_REXT8_444 = true
-        videoCodecHint.AV1_REXT10_444 = true
     } else if (settings.videoCodec == "auto") {
         videoCodecHint = allVideoCodecs()
+    }
+    // Moonlight picks AV1 Main10 whenever both sides offer it, even for SDR, and the
+    // browser's WebRTC AV1 decoder drops 10-bit frames, so only offer it for HDR.
+    if (!settings.hdr) {
+        videoCodecHint.AV1_MAIN10 = false
+        videoCodecHint.AV1_HIGH10_444 = false
     }
     return videoCodecHint
 }
@@ -95,11 +124,6 @@ export class Stream implements Component {
 
     /** Moonlight video path is active (received ConnectionComplete). */
     private streamingVideoActive = false
-    private lastAppliedBitrateMbps: number | null = null
-    private pendingBitrateAckKbps: number | null = null
-    private pendingBitrateAckSource: VideoBitrateChangeSource | null = null
-    private bitrateRequestDebounceTimer: ReturnType<typeof setTimeout> | null = null
-    private readonly bitrateDebounceMs = 320
 
     private api: Api
 
@@ -134,10 +158,39 @@ export class Stream implements Component {
     private dragOverHandler = (event: DragEvent) => this.onDragOver(event)
     private dropHandler = (event: DragEvent) => this.onDrop(event)
 
-    constructor(api: Api, hostId: number, appId: number, settings: Settings, viewerScreenSize: [number, number]) {
+    private readonly transportHint: StartupTransport
+    private reachedTransport: StartupTransport = "direct"
+    private startupPercent = 0
+    private moonlightStreamStarted = false
+    private completedMoonlightStages = 0
+    private firstFrameSeen = false
+    private decodersReady = false
+    private firstFrameEmitted = false
+    private closed = false
+    private readonly firstFrameHandler = () => {
+        if (!this.firstFrameSeen) {
+            this.debugLog("[Connect] firstFrame seen from renderer")
+        }
+        this.firstFrameSeen = true
+        this.maybeEmitFirstVideoFrame()
+    }
+
+    constructor(
+        api: Api,
+        hostId: number,
+        appId: number,
+        settings: Settings,
+        viewerScreenSize: [number, number],
+        options: StreamStartOptions = {},
+    ) {
+        this.transportHint = options.transportHint ?? "direct"
         this.logger.addInfoListener((info, type) => {
             this.debugLog(info, { type: type ?? undefined })
         })
+        // Renderers can draw before ConnectionComplete arrives, so listen from the start.
+        this.divElement.addEventListener(FIRST_VIDEO_FRAME_EVENT, this.firstFrameHandler)
+        // Info listeners are attached right after construction.
+        queueMicrotask(() => this.emitStartupProgress(2, "connect"))
 
         this.api = api
 
@@ -159,12 +212,15 @@ export class Stream implements Component {
         this.ws.addEventListener("close", this.onWsClose.bind(this))
         this.ws.addEventListener("message", this.onRawWsMessage.bind(this))
 
+        this.debugLog("[Connect] sending Init")
         this.sendWsMessage({
             Init: {
                 host_id: this.hostId,
                 app_id: this.appId,
                 video_frame_queue_size: this.settings.videoFrameQueueSize,
                 audio_sample_queue_size: this.settings.audioSampleQueueSize,
+                // Always enable client mic uplink for every stream session.
+                client_mic_enabled: true,
             }
         })
 
@@ -352,15 +408,96 @@ export class Stream implements Component {
             text.includes("connection status") ||
             text.includes("trạng thái kết nối") ||
             text.includes("connection complete") ||
-            text.includes("kết nối hoàn tất")
+            text.includes("kết nối hoàn tất") ||
+            text.includes("[clientmic]") ||
+            text.includes("voice") ||
+            text.includes("[connect]") ||
+            text.includes("[startup]") ||
+            text.includes("microphone") ||
+            text.includes("firstframe") ||
+            text.includes("first frame") ||
+            text.includes("webrtc") ||
+            text.includes("signaling") ||
+            text.includes("transceiver") ||
+            text.includes("getusermedia")
         )
     }
 
+    private dispatchInfo(detail: InfoEvent["detail"]) {
+        const event: InfoEvent = new CustomEvent("stream-info", { detail })
+        this.eventTarget.dispatchEvent(event)
+    }
+
+    private emitStartupProgress(percent: number, step: StartupStep) {
+        if (this.closed || this.firstFrameEmitted) return
+        this.startupPercent = Math.max(this.startupPercent, percent)
+        this.dispatchInfo({ type: "startupProgress", percent: this.startupPercent, step })
+    }
+
+    /** Server startup stages arrive as plain DebugLog lines; map them to progress before log filtering. */
+    private trackStartupDebugLog(message: string) {
+        if (message === "Preparing nextGPU session...") {
+            this.emitStartupProgress(15, "prep")
+        } else if (message === "Cleaning nextGPU session...") {
+            // Repeats every few seconds while the host resets the rental user; each one counts as progress.
+            this.emitStartupProgress(18, "clean")
+        } else if (message === "Launching streamer") {
+            this.emitStartupProgress(22, "launchStreamer")
+        } else if (message === "Completed Stage: Launch Streamer") {
+            this.emitStartupProgress(28, "launchStreamer")
+        } else if (message === "Waiting for Transport to negotiate") {
+            this.emitStartupProgress(32, "negotiate")
+        } else if (message === "Moonlight Stream") {
+            this.moonlightStreamStarted = true
+            this.emitStartupProgress(50, "hostLaunch")
+        } else if (this.moonlightStreamStarted && message.startsWith("Starting Stage: ")) {
+            this.emitStartupProgress(this.startupPercent, "stages")
+        } else if (this.moonlightStreamStarted && message.startsWith("Completed Stage: ")) {
+            this.completedMoonlightStages += 1
+            this.emitStartupProgress(
+                Math.min(MOONLIGHT_STAGE_PERCENT_CAP, 50 + 3 * this.completedMoonlightStages),
+                "stages",
+            )
+        }
+    }
+
+    private maybeEmitFirstVideoFrame() {
+        if (this.closed || this.firstFrameEmitted || !this.firstFrameSeen || !this.decodersReady) return
+        this.firstFrameEmitted = true
+        this.debugLog("[Connect] firstFrame emitted (decoders ready)")
+        this.dispatchInfo({ type: "firstVideoFrame" })
+    }
+
+    /** Transport that the last negotiation used or fell back to; pass as a hint to the next attempt. */
+    get usedTransport(): StartupTransport {
+        return this.reachedTransport
+    }
+
     private async onMessage(message: StreamServerMessage) {
+        if (message === "SessionCancelled") {
+            this.dispatchInfo({ type: "sessionCancelled" })
+            this.streamingVideoActive = false
+            this.debugLog(streamDebugLine("log.connectionTerminated", { code: "SessionCancelled" }), {
+                type: "fatalDescription",
+            })
+            return
+        }
+
         if ("DebugLog" in message) {
             const debugLog = message.DebugLog
-
-            this.debugLog(debugLog.message, {
+            const msg = debugLog.message ?? ""
+            // Drop host dumps that include SDP / ICE URLs / candidate lines.
+            if (
+                msg.includes("m=[") ||
+                msg.includes("a=send") ||
+                msg.includes("a=recv") ||
+                /\bcandidate:/i.test(msg) ||
+                /\b(stun|turn|turns):/i.test(msg)
+            ) {
+                return
+            }
+            this.trackStartupDebugLog(msg)
+            this.debugLog(msg, {
                 type: debugLog.ty ?? undefined
             })
         } else if ("UpdateApp" in message) {
@@ -369,7 +506,9 @@ export class Stream implements Component {
             })
 
             this.eventTarget.dispatchEvent(event)
+            this.emitStartupProgress(10, "appCheck")
         } else if ("ConnectionComplete" in message) {
+            this.emitStartupProgress(90, "decoders")
             const capabilities = message.ConnectionComplete.capabilities
             const formatRaw = message.ConnectionComplete.format
             const width = message.ConnectionComplete.width
@@ -396,6 +535,8 @@ export class Stream implements Component {
             this.eventTarget.dispatchEvent(event)
 
             this.input.onStreamStart(capabilities, [width, height])
+            // Refresh host lock state; first client keydown will toggle host if mismatched.
+            this.sendGeneralMessage("QueryKeyboardLocks")
 
             this.stats.setVideoInfo(format ?? "Unknown", width, height, fps)
             // HDR state will be set when server sends HdrModeUpdate message
@@ -411,38 +552,40 @@ export class Stream implements Component {
             }
 
             if (!this.videoRenderer || !this.audioPlayer) {
-                throw "Video renderer or audio player not initialized!"
+                this.debugLog("Failed to start stream because the video renderer or audio player is not initialized", { type: "fatalDescription" })
+                return
             }
 
-            await Promise.all([
-                this.videoRenderer.setup({
-                    codec: format,
-                    fps,
-                    width,
-                    height,
-                }),
-                this.audioPlayer.setup({
-                    sampleRate: audioSampleRate,
-                    channels: audioChannelCount,
-                    streams: audioStreams,
-                    coupledStreams: audioCoupledStreams,
-                    samplesPerFrame: audioSamplesPerFrame,
-                    mapping: audioMapping,
-                })
-            ])
+            try {
+                await Promise.all([
+                    this.videoRenderer.setup({
+                        codec: format,
+                        fps,
+                        width,
+                        height,
+                    }),
+                    this.audioPlayer.setup({
+                        sampleRate: audioSampleRate,
+                        channels: audioChannelCount,
+                        streams: audioStreams,
+                        coupledStreams: audioCoupledStreams,
+                        samplesPerFrame: audioSamplesPerFrame,
+                        mapping: audioMapping,
+                    })
+                ])
+            } catch (err) {
+                console.error("[Stream]: decoder setup failed", err)
+                this.debugLog(`Failed to set up the video or audio decoder: ${err}`, { type: "fatalDescription" })
+                return
+            }
             this.streamingVideoActive = true
-            this.lastAppliedBitrateMbps = this.settings.bitrate
+            this.emitStartupProgress(95, "firstFrame")
+            this.decodersReady = true
+            this.maybeEmitFirstVideoFrame()
         } else if ("ConnectionTerminated" in message) {
             const code = message.ConnectionTerminated.error_code
 
             this.streamingVideoActive = false
-            this.lastAppliedBitrateMbps = null
-            this.pendingBitrateAckKbps = null
-            this.pendingBitrateAckSource = null
-            if (this.bitrateRequestDebounceTimer != null) {
-                clearTimeout(this.bitrateRequestDebounceTimer)
-                this.bitrateRequestDebounceTimer = null
-            }
 
             this.debugLog(streamDebugLine("log.connectionTerminated", { code }), { type: "fatalDescription" })
         }
@@ -452,20 +595,8 @@ export class Stream implements Component {
 
             this.iceServers = this.normalizeIceServersForUdpP2P(iceServers)
 
-            this.debugLog(`window.isSecureContext: ${window.isSecureContext}`)
-            const prettyIceUrls: string[] = []
-            for (const server of this.iceServers) {
-                const urls = Array.isArray(server.urls) ? server.urls : [server.urls]
-                for (const url of urls) {
-                    if (typeof url == "string") {
-                        prettyIceUrls.push(url)
-                    }
-                }
-            }
-            this.debugLog(`Using WebRTC Ice Servers: ${createPrettyList(
-                prettyIceUrls
-            )}`)
-
+            this.debugLog("[Connect] setup OK")
+            this.emitStartupProgress(35, "negotiate")
             await this.startConnection()
         }
         // -- WebRTC
@@ -473,8 +604,6 @@ export class Stream implements Component {
             const webrtcMessage = message.WebRtc
             if (this.transport instanceof WebRTCTransport) {
                 this.transport.onReceiveMessage(webrtcMessage)
-            } else {
-                this.debugLog(`Received WebRTC message but transport is currently ${this.transport?.implementationName}`)
             }
         }
     }
@@ -487,13 +616,17 @@ export class Stream implements Component {
         hotspot_y: number
         rgba: Array<number>
     }) {
-        const hostCursorHidden = !cursor.visible || cursor.width <= 0 || cursor.height <= 0 || cursor.rgba.length == 0
+        const hostCursorHidden = isHostCursorHidden(cursor)
         if (hostCursorHidden != this.lastEmittedHostCursorHidden) {
             this.lastEmittedHostCursorHidden = hostCursorHidden
             const event: InfoEvent = new CustomEvent("stream-info", {
                 detail: { type: "hostCursorHidden", hidden: hostCursorHidden },
             })
             this.eventTarget.dispatchEvent(event)
+            const shapeEvent: InfoEvent = new CustomEvent("stream-info", {
+                detail: { type: "hostCursorShape", frame: null },
+            })
+            this.eventTarget.dispatchEvent(shapeEvent)
         }
 
         if (hostCursorHidden) {
@@ -502,75 +635,41 @@ export class Stream implements Component {
             return
         }
 
-        // Most browsers cap custom cursor bitmaps around 128x128 px.
-        const maxCursorSize = 128
-        const renderWidth = Math.min(cursor.width, maxCursorSize)
-        const renderHeight = Math.min(cursor.height, maxCursorSize)
-
-        // Compact checksum for update dedupe.
-        let checksum = 2166136261 >>> 0
-        for (let i = 0; i < cursor.rgba.length; i++) {
-            checksum ^= (cursor.rgba[i] ?? 0) & 0xff
-            checksum = Math.imul(checksum, 16777619) >>> 0
+        const frame = buildHostCursorFrame(cursor)
+        if (!frame) {
+            return
         }
-        const signature = `${cursor.width}x${cursor.height}:${cursor.hotspot_x},${cursor.hotspot_y}:${cursor.rgba.length}:${checksum}`
-        if (signature === this.lastCursorSignature) {
+        if (frame.signature === this.lastCursorSignature) {
             return
         }
 
-        const canvas = document.createElement("canvas")
-        canvas.width = cursor.width
-        canvas.height = cursor.height
-        const ctx = canvas.getContext("2d")
-        if (!ctx) {
-            return
-        }
-
-        const imageData = ctx.createImageData(cursor.width, cursor.height)
-        const rgba = cursor.rgba
-        const maxLen = Math.min(imageData.data.length, rgba.length)
-        for (let i = 0; i < maxLen; i++) {
-            imageData.data[i] = rgba[i]
-        }
-        ctx.putImageData(imageData, 0, 0)
-
-        let outputDataUrl = canvas.toDataURL("image/png")
-        let hotspotX = cursor.hotspot_x
-        let hotspotY = cursor.hotspot_y
-
-        if (renderWidth != cursor.width || renderHeight != cursor.height) {
-            const scaled = document.createElement("canvas")
-            scaled.width = renderWidth
-            scaled.height = renderHeight
-            const scaledCtx = scaled.getContext("2d")
-            if (scaledCtx) {
-                scaledCtx.drawImage(canvas, 0, 0, renderWidth, renderHeight)
-                outputDataUrl = scaled.toDataURL("image/png")
-                hotspotX = Math.round((cursor.hotspot_x * renderWidth) / cursor.width)
-                hotspotY = Math.round((cursor.hotspot_y * renderHeight) / cursor.height)
-            }
-        }
-
-        hotspotX = Math.max(0, Math.min(hotspotX, renderWidth - 1))
-        hotspotY = Math.max(0, Math.min(hotspotY, renderHeight - 1))
-
-        this.divElement.style.cursor = `url('${outputDataUrl}') ${hotspotX} ${hotspotY}, auto`
-        this.lastCursorSignature = signature
+        this.divElement.style.cursor = `url('${frame.dataUrl}') ${frame.hotspotX} ${frame.hotspotY}, auto`
+        this.lastCursorSignature = frame.signature
         this.debugLog(
-            `[CursorShape] applied ${cursor.width}x${cursor.height} -> ${renderWidth}x${renderHeight} hotspot(${hotspotX},${hotspotY}) checksum=${checksum}`
+            `[CursorShape] applied ${frame.sourceWidth}x${frame.sourceHeight} -> ${frame.renderWidth}x${frame.renderHeight} hotspot(${frame.hotspotX},${frame.hotspotY})`
         )
+
+        const shapeEvent: InfoEvent = new CustomEvent("stream-info", {
+            detail: { type: "hostCursorShape", frame },
+        })
+        this.eventTarget.dispatchEvent(shapeEvent)
     }
 
     async startConnection() {
-        this.debugLog(`Using transport: ${this.settings.dataTransport}`)
+        this.debugLog(`[Connect] transport=${this.settings.dataTransport}`)
         this.resetKeyboardState("before connection start")
 
         if (this.settings.dataTransport == "auto") {
-            let shutdownReason = await this.tryWebRTCTransport()
-
-            if (shutdownReason == "failednoconnect") {
-                this.debugLog("Failed to establish WebRTC connection. Falling back to Web Socket transport.", { type: "ifErrorDescription" })
+            if (this.transportHint == "websocket") {
+                this.debugLog("Previous attempt needed the Web Socket transport, skipping WebRTC")
                 await this.tryWebSocketTransport()
+            } else {
+                let shutdownReason = await this.tryWebRTCTransport()
+
+                if (shutdownReason == "failednoconnect" && !this.closed) {
+                    this.debugLog("Failed to establish WebRTC connection. Falling back to Web Socket transport.", { type: "ifErrorDescription" })
+                    await this.tryWebSocketTransport()
+                }
             }
         } else if (this.settings.dataTransport == "webrtc") {
             await this.tryWebRTCTransport()
@@ -578,6 +677,7 @@ export class Stream implements Component {
             await this.tryWebSocketTransport()
         }
 
+        if (this.closed) return
         this.debugLog("Tried all configured transport options but no connection was possible", { type: "fatal" })
     }
 
@@ -586,6 +686,41 @@ export class Stream implements Component {
     private resetKeyboardState(reason: string) {
         this.debugLog(`[Keyboard] Resetting keyboard state (${reason})`)
         this.input.onInputContextLost()
+    }
+
+    setClientMicrophoneMuted(muted: boolean): void {
+        if (this.transport instanceof WebRTCTransport) {
+            this.transport.setClientMicrophoneMuted(muted)
+        }
+    }
+
+    hasClientMicrophone(): boolean {
+        return this.transport instanceof WebRTCTransport && this.transport.hasClientMicrophone()
+    }
+
+    isClientMicrophoneMuted(): boolean {
+        return this.transport instanceof WebRTCTransport && this.transport.isClientMicrophoneMuted()
+    }
+
+    getClientMicDsp(): {
+        echoCancellation: boolean
+        noiseSuppression: boolean
+        gainPercent: number
+    } {
+        if (this.transport instanceof WebRTCTransport) {
+            return this.transport.getClientMicDsp()
+        }
+        return { echoCancellation: false, noiseSuppression: false, gainPercent: 100 }
+    }
+
+    async setClientMicDsp(partial: {
+        echoCancellation?: boolean
+        noiseSuppression?: boolean
+        gainPercent?: number
+    }): Promise<void> {
+        if (this.transport instanceof WebRTCTransport) {
+            await this.transport.setClientMicDsp(partial)
+        }
     }
 
     private setTransport(transport: Transport) {
@@ -700,16 +835,6 @@ export class Stream implements Component {
         }
     }
 
-    private clearPendingBitrateAckIfMatches(kbps: number): VideoBitrateChangeSource | undefined {
-        const source =
-            this.pendingBitrateAckKbps === kbps ? (this.pendingBitrateAckSource ?? undefined) : undefined
-        if (this.pendingBitrateAckKbps === kbps) {
-            this.pendingBitrateAckKbps = null
-            this.pendingBitrateAckSource = null
-        }
-        return source
-    }
-
     private handleGeneralMessage(message: GeneralServerMessage) {
         if ("HdrModeUpdate" in message) {
             const hdrUpdate = message.HdrModeUpdate
@@ -727,34 +852,15 @@ export class Stream implements Component {
                 })
                 this.eventTarget.dispatchEvent(event)
             }
-        } else if ("BitrateApplied" in message) {
-            const kbps = message.BitrateApplied.bitrate_kbps
-            const source = this.clearPendingBitrateAckIfMatches(kbps)
-            console.info(`${MOONLIGHT_BITRATE_LOG_PREFIX} applied: ${kbps} kbps (WebRTC general)`)
-            const hostApplied: InfoEvent = new CustomEvent("stream-info", {
-                detail: {
-                    type: "bitrateHostApplied",
-                    mbps: kbps / 1000,
-                    kbps,
-                    source,
-                },
+        } else if ("KeyboardLocks" in message) {
+            const locks = message.KeyboardLocks
+            this.debugLog(
+                `[Keyboard] Host locks caps=${locks.caps_lock} num=${locks.num_lock}`,
+            )
+            this.input.setHostKeyboardLocks({
+                caps_lock: locks.caps_lock,
+                num_lock: locks.num_lock,
             })
-            this.eventTarget.dispatchEvent(hostApplied)
-        } else if ("BitrateRejected" in message) {
-            const kbps = message.BitrateRejected.bitrate_kbps
-            const reason = message.BitrateRejected.reason
-            const source = this.clearPendingBitrateAckIfMatches(kbps)
-            console.warn(`${MOONLIGHT_BITRATE_LOG_PREFIX} rejected: ${kbps} kbps (${reason})`)
-            const hostRejected: InfoEvent = new CustomEvent("stream-info", {
-                detail: {
-                    type: "bitrateHostRejected",
-                    mbps: kbps / 1000,
-                    kbps,
-                    reason,
-                    source,
-                },
-            })
-            this.eventTarget.dispatchEvent(hostRejected)
         }
     }
 
@@ -966,15 +1072,18 @@ export class Stream implements Component {
         return normalizedServers
     }
 
-    private async connectWebRTCWithMode(mode: WebRTCIceMode, timeoutMs: number): Promise<{ transport: WebRTCTransport, connected: boolean }> {
+    private async connectWebRTCWithMode(mode: WebRTCIceMode): Promise<{ transport: WebRTCTransport, connected: boolean }> {
         const transport = new WebRTCTransport(this.logger)
         transport.onsendmessage = (message) => this.sendWsMessage({ WebRtc: message })
 
-        transport.initPeer({
+        this.debugLog(`[Connect] start (${mode})`)
+        await transport.initPeer({
             iceServers: this.iceServers ?? [],
         }, mode)
+        // Mic capture waits until after WebRTC connects — must not touch SDP/ICE.
         this.setTransport(transport)
 
+        // Wait for a real connect or close; do not abort on a wall-clock timeout.
         const connected = await new Promise<boolean>((resolve) => {
             let done = false
             const complete = (value: boolean) => {
@@ -985,23 +1094,19 @@ export class Stream implements Component {
                 resolve(value)
             }
 
-            const timer = window.setTimeout(() => {
-                this.debugLog(`WebRTC ${mode} attempt timed out after ${timeoutMs}ms`)
-                complete(false)
-            }, timeoutMs)
-
             transport.onconnect = () => {
-                clearTimeout(timer)
+                this.debugLog(`[Connect] connected (${mode})`)
                 complete(true)
             }
             transport.onclose = () => {
-                clearTimeout(timer)
+                this.debugLog(`[Connect] closed before connect (${mode})`)
                 this.resetKeyboardState("transport closed during negotiation")
                 complete(false)
             }
         })
 
         if (!connected) {
+            this.debugLog(`[Connect] failed (${mode})`)
             await transport.close()
         }
 
@@ -1009,40 +1114,62 @@ export class Stream implements Component {
     }
 
     private async tryWebRTCTransport(): Promise<TransportShutdown> {
-        this.debugLog("Trying WebRTC transport")
+        this.debugLog("[Connect] WebRTC")
 
         this.sendWsMessage({
             SetTransport: "WebRTC"
         })
 
         if (!this.iceServers) {
-            this.debugLog(`Failed to try WebRTC Transport: no ice servers available`)
+            this.debugLog("[Connect] no ICE config")
             return "failednoconnect"
         }
 
-        // Staggered direct retries before relay fallback increases UDP P2P success under CGNAT.
-        const directAttempt = await this.connectWebRTCWithMode("prefer-direct", 3200)
-        let transport = directAttempt.transport
-        let result = directAttempt.connected
+        let transport: WebRTCTransport | null = null
+        let result = false
 
-        if (!result) {
-            this.debugLog("Direct WebRTC attempt failed, retrying direct once with refreshed NAT warmup")
-            const secondDirectAttempt = await this.connectWebRTCWithMode("prefer-direct", 2600)
-            transport = secondDirectAttempt.transport
-            result = secondDirectAttempt.connected
+        if (this.transportHint == "relay") {
+            this.debugLog("[Connect] skip direct (use relay)")
+        } else {
+            // Staggered direct retries before relay fallback increases UDP P2P success under CGNAT.
+            this.reachedTransport = "direct"
+            this.emitStartupProgress(37, "negotiate")
+            const directAttempt = await this.connectWebRTCWithMode("prefer-direct")
+            transport = directAttempt.transport
+            result = directAttempt.connected
+
+            if (!result && !this.closed) {
+                this.debugLog("[Connect] retry direct")
+                this.emitStartupProgress(40, "negotiate")
+                const secondDirectAttempt = await this.connectWebRTCWithMode("prefer-direct")
+                transport = secondDirectAttempt.transport
+                result = secondDirectAttempt.connected
+            }
         }
 
-        if (!result) {
-            this.debugLog("Direct WebRTC retries failed, retrying with relay-only fallback window")
-            const relayAttempt = await this.connectWebRTCWithMode("relay-only", 6000)
+        if (!result && !this.closed) {
+            this.debugLog("[Connect] fallback relay")
+            this.reachedTransport = "relay"
+            this.emitStartupProgress(43, "negotiate")
+            const relayAttempt = await this.connectWebRTCWithMode("relay-only")
             transport = relayAttempt.transport
             result = relayAttempt.connected
         }
 
-        this.debugLog(`WebRTC negotiation success: ${result}`)
+        this.debugLog(`[Connect] done ok=${result}`)
 
-        if (!result) {
+        if (!result || !transport) {
             return "failednoconnect"
+        }
+        const connectedTransport = transport
+        this.emitStartupProgress(45, "startStream")
+
+        // Always try mic after ICE connect; never fail the stream if gum/attach fails.
+        this.settings.clientMicEnabled = true
+        try {
+            await connectedTransport.enableClientMicrophone()
+        } catch {
+            // fail-soft: continue without uplink
         }
 
         // Print pipe support
@@ -1060,14 +1187,14 @@ export class Stream implements Component {
         if (!videoCodecSupport) {
             this.debugLog("No video pipeline was found for the codec that was specified. If you're unsure which codecs are supported use H264.", { type: "fatalDescription" })
 
-            await transport.close()
+            await connectedTransport.close()
             return "failednoconnect"
         }
 
         await this.startStream(videoCodecSupport)
 
         return new Promise((resolve, reject) => {
-            transport.onclose = (shutdown) => {
+            connectedTransport.onclose = (shutdown) => {
                 this.resetKeyboardState(`transport closed (${shutdown})`)
                 resolve(shutdown)
             }
@@ -1075,6 +1202,8 @@ export class Stream implements Component {
     }
     private async tryWebSocketTransport() {
         this.debugLog("Trying Web Socket transport")
+        this.reachedTransport = "websocket"
+        this.emitStartupProgress(44, "startStream")
 
         this.sendWsMessage({
             SetTransport: "WebSocket"
@@ -1126,7 +1255,15 @@ export class Stream implements Component {
 
         return supportedVideoCodecs
     }
+    private sendVideoIdrRequest: (() => void) | null = null
+
+    /** Ask the host for a keyframe. Only the data video channel needs this; WebRTC tracks request their own. */
+    requestVideoIdr(): void {
+        this.sendVideoIdrRequest?.()
+    }
+
     private async createVideoRenderer(): Promise<VideoCodecSupport | null> {
+        this.sendVideoIdrRequest = null
         if (this.videoRenderer) {
             this.debugLog("Found an old video renderer -> cleaning it up")
 
@@ -1152,15 +1289,27 @@ export class Stream implements Component {
         })
         this.debugLog(`Transport supports these video codecs: ${JSON.stringify(transportCodecSupport)}`)
 
+        let availableCodecs = andVideoCodecs(codecHint, transportCodecSupport)
+        const video = this.transport.getChannel(TransportChannelId.HOST_VIDEO)
+        if (video.type == "videotrack") {
+            const elementInfo = await VideoElementRenderer.getInfo()
+            if (elementInfo.supportedVideoCodecs) {
+                availableCodecs = andVideoCodecs(availableCodecs, elementInfo.supportedVideoCodecs)
+            }
+        }
+        const chosenCodecs = (this.settings.videoCodec == "h265" || this.settings.videoCodec == "auto")
+            ? selectCodecFallback(availableCodecs)
+            : availableCodecs
+        this.debugLog(`Codec fallback selected: ${JSON.stringify(chosenCodecs)}`)
+
         const videoSettings: VideoPipelineOptions = {
-            supportedVideoCodecs: andVideoCodecs(codecHint, transportCodecSupport),
+            supportedVideoCodecs: chosenCodecs,
             canvasRenderer: this.settings.canvasRenderer,
             forceVideoElementRenderer: this.settings.forceVideoElementRenderer,
             canvasVsync: this.settings.canvasVsync
         }
 
         let pipelineCodecSupport
-        const video = this.transport.getChannel(TransportChannelId.HOST_VIDEO)
         if (video.type == "videotrack") {
             // WebRTC track mode is expected to be the most stable path for real-time gameplay.
             // Force HTMLVideoElement renderer here to avoid canvas/frame-processor regressions
@@ -1185,7 +1334,13 @@ export class Stream implements Component {
 
             this.videoRenderer = videoRenderer
         } else if (video.type == "data") {
-            const { videoRenderer, supportedCodecs, error } = await buildVideoPipeline("data", videoSettings, this.logger)
+            // The video element renderer cannot take a data channel. Leave pipeline
+            // selection free so H.265 / AV1 Main 8 / H.264 can each find a decoder.
+            const dataVideoSettings: VideoPipelineOptions = {
+                ...videoSettings,
+                forceVideoElementRenderer: false,
+            }
+            const { videoRenderer, supportedCodecs, error } = await buildVideoPipeline("data", dataVideoSettings, this.logger)
 
             if (error) {
                 return null
@@ -1194,18 +1349,23 @@ export class Stream implements Component {
 
             videoRenderer.mount(this.divElement)
 
+            const sendIdrRequest = () => {
+                const buffer = new ByteBuffer(1)
+
+                buffer.putU8(0)
+
+                buffer.flip()
+
+                video.send(buffer.getRemainingBuffer().buffer)
+            }
+            this.sendVideoIdrRequest = sendIdrRequest
+
             video.addReceiveListener((data) => {
                 videoRenderer.submitPacket(data)
 
                 // data pipeline support requesting idrs over video channel
                 if (videoRenderer.pollRequestIdr()) {
-                    const buffer = new ByteBuffer(1)
-
-                    buffer.putU8(0)
-
-                    buffer.flip()
-
-                    video.send(buffer.getRemainingBuffer().buffer)
+                    sendIdrRequest()
                 }
             })
 
@@ -1215,6 +1375,9 @@ export class Stream implements Component {
             return null
         }
 
+        if (this.settings.videoCodec == "h265" || this.settings.videoCodec == "auto") {
+            return selectCodecFallback(pipelineCodecSupport)
+        }
         return pipelineCodecSupport
     }
     private async createAudioPlayer(): Promise<boolean> {
@@ -1278,12 +1441,14 @@ export class Stream implements Component {
                 width: this.streamerSize[0],
                 height: this.streamerSize[1],
                 play_audio_local: this.settings.playAudioLocal,
+                client_mic_enabled: true,
                 video_supported_formats: createSupportedVideoFormatsBits(videoCodecSupport),
                 video_colorspace: "Rec709",
                 video_color_range_full: false,
                 hdr: this.settings.hdr ?? false,
             }
         }
+        this.debugLog("[Connect] StartStream")
         this.debugLog(`Starting stream with info: ${JSON.stringify(message)}`)
         this.debugLog(`Stream video codec info: ${JSON.stringify(videoCodecSupport)}`)
 
@@ -1309,6 +1474,7 @@ export class Stream implements Component {
         document.removeEventListener("pointerlockchange", this.pointerLockChangeHandler)
         this.divElement.removeEventListener("dragover", this.dragOverHandler)
         this.divElement.removeEventListener("drop", this.dropHandler)
+        this.divElement.removeEventListener(FIRST_VIDEO_FRAME_EVENT, this.firstFrameHandler)
         parent.removeChild(this.divElement)
     }
 
@@ -1324,6 +1490,7 @@ export class Stream implements Component {
 
     private onWsOpen() {
         this.debugLog(`Web Socket Open`)
+        this.emitStartupProgress(5, "appCheck")
 
         for (const raw of this.wsSendBuffer.splice(0)) {
             this.ws.send(raw)
@@ -1331,14 +1498,10 @@ export class Stream implements Component {
     }
     private onWsClose() {
         this.debugLog(`Web Socket Closed`)
-        this.streamingVideoActive = false
-        this.lastAppliedBitrateMbps = null
-        this.pendingBitrateAckKbps = null
-        this.pendingBitrateAckSource = null
-        if (this.bitrateRequestDebounceTimer != null) {
-            clearTimeout(this.bitrateRequestDebounceTimer)
-            this.bitrateRequestDebounceTimer = null
+        if (!this.closed) {
+            this.dispatchInfo({ type: "transportClosed", reason: "web socket closed" })
         }
+        this.streamingVideoActive = false
         this.resetKeyboardState("websocket closed")
     }
     private onError(event: Event) {
@@ -1346,6 +1509,9 @@ export class Stream implements Component {
         this.resetKeyboardState("transport error")
 
         console.error(`Web Socket or WebRtcPeer Error`, event)
+        if (!this.closed) {
+            this.dispatchInfo({ type: "transportClosed", reason: "web socket error" })
+        }
     }
 
     private sendWsMessage(message: StreamClientMessage) {
@@ -1368,13 +1534,6 @@ export class Stream implements Component {
     stop(): Promise<boolean> {
         this.resetKeyboardState("before stream stop")
         this.streamingVideoActive = false
-        this.lastAppliedBitrateMbps = null
-        this.pendingBitrateAckKbps = null
-        this.pendingBitrateAckSource = null
-        if (this.bitrateRequestDebounceTimer != null) {
-            clearTimeout(this.bitrateRequestDebounceTimer)
-            this.bitrateRequestDebounceTimer = null
-        }
         if (!this.sendGeneralMessage("Stop")) {
             return Promise.resolve(false)
         }
@@ -1383,6 +1542,38 @@ export class Stream implements Component {
         return new Promise((resolve, _reject) => {
             setTimeout(() => resolve(true), 100)
         })
+    }
+
+    /**
+     * Tear the whole session down, including the web socket, so the server stops the streamer.
+     * `stop()` alone only works once the general data channel exists.
+     */
+    async close(): Promise<void> {
+        if (this.closed) return
+        try {
+            await this.stop()
+        } catch (err) {
+            console.debug("[Stream]: stop before close failed", err)
+        }
+        this.closed = true
+        const transport = this.transport
+        this.transport = null
+        try {
+            await transport?.close()
+        } catch (err) {
+            console.debug("[Stream]: transport close failed", err)
+        }
+        if (this.ws.readyState == WebSocket.CONNECTING || this.ws.readyState == WebSocket.OPEN) {
+            this.ws.close()
+        }
+        this.stopRttKeepalive()
+        this.sendVideoIdrRequest = null
+        try {
+            this.videoRenderer?.cleanup()
+            this.audioPlayer?.cleanup()
+        } catch (err) {
+            console.debug("[Stream]: renderer cleanup on close failed", err)
+        }
     }
 
     // -- Class Api
@@ -1404,67 +1595,9 @@ export class Stream implements Component {
         return this.stats
     }
 
-    /** Last video bitrate (Mbps) applied to the host via SetVideoBitrate, or initial session bitrate before first change. */
-    getRequestedVideoBitrateMbps(): number {
-        return this.lastAppliedBitrateMbps ?? this.settings.bitrate
-    }
-
-    /**
-     * Send realtime bitrate to the host (debounced for slider-like sources).
-     * `mbps` is converted to kbps for the wire and sent on the WebRTC `general` data channel when available.
-     */
-    requestVideoBitrateMbps(mbps: number, source: VideoBitrateChangeSource, opts?: { immediate?: boolean }): void {
-        const immediate = opts?.immediate === true
-        const bitrateKbps = Math.round(mbps * 1000)
-        if (!Number.isFinite(bitrateKbps) || bitrateKbps < 500) {
-            return
-        }
-
-        const fromMbps = this.lastAppliedBitrateMbps ?? this.settings.bitrate
-        const doSend = () => {
-            const appliedMbps = bitrateKbps / 1000
-            console.info(
-                `${MOONLIGHT_BITRATE_LOG_PREFIX} request: from=${fromMbps} to=${appliedMbps} Mbps (${bitrateKbps} kbps wire) source=${source}`
-            )
-            if (!this.sendGeneralMessage({ SetVideoBitrate: { bitrate_kbps: bitrateKbps } })) {
-                console.info(
-                    `${MOONLIGHT_BITRATE_LOG_PREFIX} request: WebRTC general channel unavailable; skip send to=${appliedMbps} Mbps source=${source}`
-                )
-                return
-            }
-            this.pendingBitrateAckKbps = bitrateKbps
-            this.pendingBitrateAckSource = source
-            this.lastAppliedBitrateMbps = appliedMbps
-            const applied: InfoEvent = new CustomEvent("stream-info", {
-                detail: { type: "bitrateRequestApplied", mbps: appliedMbps, source },
-            })
-            this.eventTarget.dispatchEvent(applied)
-        }
-
-        if (immediate || source === "preset") {
-            if (this.bitrateRequestDebounceTimer != null) {
-                clearTimeout(this.bitrateRequestDebounceTimer)
-                this.bitrateRequestDebounceTimer = null
-            }
-            doSend()
-            return
-        }
-
-        if (this.bitrateRequestDebounceTimer != null) {
-            clearTimeout(this.bitrateRequestDebounceTimer)
-        }
-        this.bitrateRequestDebounceTimer = setTimeout(() => {
-            this.bitrateRequestDebounceTimer = null
-            doSend()
-        }, this.bitrateDebounceMs)
-    }
-
-    /** Update last-known bitrate for UI/logging when settings change locally (e.g. overlay slider value). */
-    noteLocalBitrateMbps(mbps: number): void {
-        const kbps = Math.round(mbps * 1000)
-        if (Number.isFinite(kbps) && kbps >= 500) {
-            this.lastAppliedBitrateMbps = kbps / 1000
-        }
+    /** Video bitrate (Mbps) this session was started with; it stays fixed until the stream restarts. */
+    getSessionBitrateMbps(): number {
+        return this.settings.bitrate
     }
 
     getStreamerSize(): [number, number] {
